@@ -22,10 +22,31 @@ Free Android app to control your **Twinkly** lights over your local Wi-Fi, with 
 1. Download the latest `.apk` from the [Releases](../../releases) page.
 2. Open it on your Android phone (Android 7.0 or later). If asked, allow installing apps from this source.
 3. Play Protect may show a warning because the app is not distributed through the Play Store. This is expected.
-4. Connect your phone to the **same Wi-Fi as your lights** and close the official Twinkly app.
-5. Open Sapin Studio, go to **Garlands → Search for my garlands**, then tap **Turn on the tree**.
 
 To update, install the new APK over the old one. Your settings are kept.
+
+## Connect your lights
+
+Before using Sapin Studio, set up your lights once with the **official Twinkly app** (Wi-Fi connection and, for the 3D effects, the 3D layout of your tree). Sapin Studio reuses that layout.
+
+1. Connect your phone to the **same Wi-Fi network as your lights**, and close the official Twinkly app.
+2. Open Sapin Studio, go to the **Garlands** tab and tap **Search for my garlands**. Discovery takes up to 20 seconds.
+3. Your lights appear in the list. If you have several garlands, they are combined into one tree.
+4. Tap the big **Turn on the tree** button. Until it turns green, you only see the preview in the app.
+
+**If nothing is found:**
+- Check that the phone and the lights are on the same Wi-Fi (not a guest network, and not mobile data).
+- Make sure the lights are powered on and the official Twinkly app is closed.
+- Some routers block device discovery. In that case, find the lights' IP address in your router's device list and type it in the **or IP address** field, then tap **Add**.
+
+## Music mode tips
+
+Music mode listens through the phone's microphone, so the app has to stay open with the screen on. A few ways to keep the phone awake while it plays:
+
+- **Developer option "Stay awake"**: enable Developer options (Settings → About phone → tap "Build number" 7 times), then turn on **Stay awake**. The screen stays on whenever the phone is charging.
+- **A keep-awake app** from the Play Store, if you prefer not to use developer options.
+- Put the phone **near the speaker** and keep it plugged in.
+- If the effects react too little or too much, adjust the **Sensitivity** slider in the Music tab.
 
 ## Permissions
 
@@ -39,7 +60,7 @@ Some effects (strobe, fast flashes) can trigger discomfort or seizures in people
 
 ## Known limitations
 
-- Music mode needs the app open and the microphone allowed.
+- Music mode needs the app open, the screen on and the microphone allowed (see the tips above).
 - Works with Twinkly lights that support the local API; other brands are not supported.
 
 ## License
