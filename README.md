@@ -14,7 +14,7 @@ Free Android app to control your **Twinkly** lights over your local Wi-Fi, with 
 - **Automatic DJ mode** that picks effects by itself from the volume and tempo
 - **Favorites** and saved effects
 - **Several garlands combined** into a single tree
-- Built-in help, available in **English, French, Spanish, German and Brazilian Portuguese**
+- Built-in help, available in **English, French, Spanish, German, Brazilian Portuguese and Italian**
 - Works fully **offline on your local network**: no account, no cloud, no ads, no tracking
 
 ## Install
