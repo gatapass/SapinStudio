@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'fr.sapinstudio.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'fr.sapinstudio.app'
+        minSdk 24
+        targetSdk 34
+        versionCode((System.getenv('VERSION_CODE') ?: '1').toInteger())
+        versionName "1.${System.getenv('VERSION_CODE') ?: '1'}"
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+    }
+
+    // Clé de signature : fixe, pour qu'une nouvelle version s'installe par-dessus
+    // l'ancienne. Elle n'est PAS dans le dépôt : le workflow la reconstruit à
+    // partir des secrets GitHub (KEYSTORE_B64, KEYSTORE_PASSWORD, KEY_ALIAS,
+    // KEY_PASSWORD) juste avant de compiler.
+    def keystore = rootProject.file('cle-signature.p12')
+    signingConfigs {
+        release {
+            if (keystore.exists()) {
+                storeFile keystore
+                storeType 'pkcs12'
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS')
+                keyPassword System.getenv('KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (keystore.exists()) {
+                signingConfig signingConfigs.release
+            }
+            minifyEnabled false
+        }
+    }
+    lint { checkReleaseBuilds false }
+}
+
+chaquopy {
+    defaultConfig { version '3.11' }
+}
