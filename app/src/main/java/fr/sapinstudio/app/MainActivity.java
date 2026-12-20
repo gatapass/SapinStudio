@@ -12,7 +12,11 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.Toast;
+import android.app.AlertDialog;
+import android.view.Gravity;
 import java.io.OutputStream;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -44,6 +48,43 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Mode « télécommande avec cette application » : on pilote l'autre téléphone. */
+    public class RemoteBridge {
+        @JavascriptInterface
+        public void enable(String address, String pin) {
+            String url = Remote.clean(address);
+            if (url.isEmpty()) return;
+            Remote.prefs(MainActivity.this).edit().putBoolean("on", true)
+                    .putString("url", url).putString("pin", pin == null ? "" : pin.trim())
+                    .putString("cookie", "").commit();
+            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                    "Mode télécommande activé : rouvre l'appli", Toast.LENGTH_LONG).show());
+            // le moteur de ce téléphone s'arrête (et ferme l'appli) : à la prochaine
+            // ouverture, l'appli sera la télécommande
+            startService(new Intent(MainActivity.this, SapinService.class)
+                    .setAction(SapinService.STOP));
+        }
+    }
+
+    private String target() {
+        return Remote.on(this) ? Remote.url(this) : PAGE;
+    }
+
+    private void remoteMenu() {
+        new AlertDialog.Builder(this)
+                .setTitle("Télécommande")
+                .setItems(new String[]{"Recharger", "Quitter le mode télécommande"},
+                        (dialog, which) -> {
+                            if (which == 0) {
+                                web.loadUrl(target());
+                            } else {
+                                Remote.prefs(this).edit().putBoolean("on", false).commit();
+                                recreate();
+                            }
+                        })
+                .show();
+    }
+
     private void save(final String name, final String mime, final byte[] data) {
         runOnUiThread(() -> {
             pendingFile = data;
@@ -70,11 +111,16 @@ public class MainActivity extends Activity {
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         web.addJavascriptInterface(new SaveBridge(), "AndroidSave");
+        web.addJavascriptInterface(new RemoteBridge(), "AndroidRemote");
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request.getUrl();
                 if (u.getHost() == null || "127.0.0.1".equals(u.getHost()) || "localhost".equals(u.getHost())) {
+                    return false;
+                }
+                if (Remote.on(MainActivity.this)
+                        && u.getHost().equals(Uri.parse(Remote.url(MainActivity.this)).getHost())) {
                     return false;
                 }
                 // les liens externes (page des versions...) s'ouvrent dans le navigateur
@@ -93,8 +139,9 @@ public class MainActivity extends Activity {
                 if (request.isForMainFrame()) {
                     view.loadDataWithBaseURL(null, "<body style='background:#0d0f1c;color:#fff;"
                             + "font:20px sans-serif;text-align:center;padding-top:40vh'>"
-                            + "Démarrage...</body>", "text/html", "utf-8", null);
-                    view.postDelayed(() -> view.loadUrl(PAGE), 1000);
+                            + (Remote.on(MainActivity.this) ? "Connexion au sapin..." : "Démarrage...")
+                            + "</body>", "text/html", "utf-8", null);
+                    view.postDelayed(() -> view.loadUrl(target()), Remote.on(MainActivity.this) ? 2500 : 1000);
                 }
             }
         });
@@ -129,6 +176,24 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        if (Remote.on(this)) {
+            // simple télécommande : pas de moteur sur ce téléphone
+            FrameLayout root = new FrameLayout(this);
+            root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+            TextView gear = new TextView(this);
+            gear.setText("⚙");
+            gear.setTextColor(0xffffffff);
+            gear.setTextSize(20);
+            gear.setGravity(Gravity.CENTER);
+            gear.setBackgroundColor(0x99222643);
+            gear.setOnClickListener(v -> remoteMenu());
+            FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(70, 110);
+            where.gravity = Gravity.CENTER_VERTICAL | Gravity.START;
+            root.addView(gear, where);
+            setContentView(root);
+            web.loadUrl(target());
+            return;
+        }
         setContentView(web);
 
         Intent service = new Intent(this, SapinService.class);

@@ -14,6 +14,7 @@ import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.Process;
 import android.util.Log;
+import android.widget.RemoteViews;
 
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
@@ -21,6 +22,7 @@ import com.chaquo.python.android.AndroidPlatform;
 /** Fait tourner le moteur d'effets, même écran éteint. */
 public class SapinService extends Service {
     static final String STOP = "fr.sapinstudio.app.STOP";
+    static final String ORDER = "fr.sapinstudio.app.ORDER";
     private static final String CHANNEL = "sapin";
 
     private PowerManager.WakeLock wakeLock;
@@ -38,6 +40,15 @@ public class SapinService extends Service {
         if (intent != null && STOP.equals(intent.getAction())) {
             quit();
             return START_NOT_STICKY;
+        }
+        if (intent != null && ORDER.equals(intent.getAction())) {
+            // bouton de la notification : précédent, suivant ou ambiance au hasard
+            final String what = intent.getStringExtra("what");
+            final Context app = getApplicationContext();
+            new Thread(() -> Remote.send(app, Remote.json(what == null ? "next" : what))).start();
+            if (started) {
+                return START_STICKY;
+            }
         }
         showNotification();
         if (!started) {
@@ -58,6 +69,12 @@ public class SapinService extends Service {
             }).start();
         }
         return START_STICKY;
+    }
+
+    private PendingIntent order(String what, int code) {
+        return PendingIntent.getService(this, code,
+                new Intent(this, SapinService.class).setAction(ORDER).putExtra("what", what),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private com.chaquo.python.PyObject python() {
@@ -96,13 +113,19 @@ public class SapinService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, SapinService.class).setAction(STOP),
                 PendingIntent.FLAG_IMMUTABLE);
+        RemoteViews buttons = new RemoteViews(getPackageName(), R.layout.notif);
+        buttons.setOnClickPendingIntent(R.id.n_prev, order("prev", 2));
+        buttons.setOnClickPendingIntent(R.id.n_next, order("next", 3));
+        buttons.setOnClickPendingIntent(R.id.n_random, order("random", 4));
+        buttons.setOnClickPendingIntent(R.id.n_stop, stop);
         Notification notification = builder
                 .setSmallIcon(R.drawable.icone)
                 .setContentTitle("Sapin Studio")
                 .setContentText("Le sapin est piloté par ce téléphone")
                 .setContentIntent(open)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "Arrêter", stop).build())
+                .setStyle(new Notification.DecoratedCustomViewStyle())
+                .setCustomContentView(buttons)
                 .build();
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, notification,
