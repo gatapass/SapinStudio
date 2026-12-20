@@ -12,11 +12,12 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.WindowManager;
-import android.widget.FrameLayout;
-import android.widget.TextView;
 import android.widget.Toast;
-import android.app.AlertDialog;
-import android.view.Gravity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.widget.RemoteViews;
 import java.io.OutputStream;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -50,6 +51,35 @@ public class MainActivity extends Activity {
 
     /** Mode « télécommande avec cette application » : on pilote l'autre téléphone. */
     public class RemoteBridge {
+        /** Le sapin s'allume ou s'éteint : le bouton de la notification change de couleur. */
+        @JavascriptInterface
+        public void setLit(boolean lit) {
+            Remote.prefs(MainActivity.this).edit().putBoolean("lit", lit).apply();
+            Notif.refresh(MainActivity.this);
+        }
+
+        /** La valeur du scintillement a changé dans l'appli : la notification la reprend. */
+        @JavascriptInterface
+        public void setSpark(int value) {
+            Remote.prefs(MainActivity.this).edit().putInt("spark", value).apply();
+            Notif.refresh(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean isOn() {
+            return Remote.on(MainActivity.this);
+        }
+
+        /** Quitte le mode télécommande (case décochée dans Automatismes). */
+        @JavascriptInterface
+        public void disable() {
+            Remote.prefs(MainActivity.this).edit().putBoolean("on", false).commit();
+            runOnUiThread(() -> {
+                clearRemoteNotification();
+                recreate();
+            });
+        }
+
         @JavascriptInterface
         public void enable(String address, String pin) {
             String url = Remote.clean(address);
@@ -66,23 +96,25 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String target() {
-        return Remote.on(this) ? Remote.url(this) : PAGE;
+    /** Notification du mode télécommande : mêmes boutons, ils pilotent l'autre téléphone. */
+    private void postRemoteNotification() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        NotificationManager manager =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        manager.notify(2, Notif.build(this, true));
     }
 
-    private void remoteMenu() {
-        new AlertDialog.Builder(this)
-                .setTitle("Télécommande")
-                .setItems(new String[]{"Recharger", "Quitter le mode télécommande"},
-                        (dialog, which) -> {
-                            if (which == 0) {
-                                web.loadUrl(target());
-                            } else {
-                                Remote.prefs(this).edit().putBoolean("on", false).commit();
-                                recreate();
-                            }
-                        })
-                .show();
+    private void clearRemoteNotification() {
+        NotificationManager manager =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        manager.cancel(2);
+    }
+
+    private String target() {
+        return Remote.on(this) ? Remote.url(this) : PAGE;
     }
 
     private void save(final String name, final String mime, final byte[] data) {
@@ -178,20 +210,14 @@ public class MainActivity extends Activity {
         });
         if (Remote.on(this)) {
             // simple télécommande : pas de moteur sur ce téléphone
-            FrameLayout root = new FrameLayout(this);
-            root.addView(web, new FrameLayout.LayoutParams(-1, -1));
-            TextView gear = new TextView(this);
-            gear.setText("⚙");
-            gear.setTextColor(0xffffffff);
-            gear.setTextSize(20);
-            gear.setGravity(Gravity.CENTER);
-            gear.setBackgroundColor(0x99222643);
-            gear.setOnClickListener(v -> remoteMenu());
-            FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(70, 110);
-            where.gravity = Gravity.CENTER_VERTICAL | Gravity.START;
-            root.addView(gear, where);
-            setContentView(root);
+            setContentView(web);
             web.loadUrl(target());
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+            } else {
+                postRemoteNotification();
+            }
             return;
         }
         setContentView(web);
@@ -223,6 +249,10 @@ public class MainActivity extends Activity {
                 }
                 micRequest = null;
             }
+            return;
+        }
+        if (Remote.on(this)) {
+            postRemoteNotification();
             return;
         }
         askBattery();

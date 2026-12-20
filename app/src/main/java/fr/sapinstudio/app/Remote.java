@@ -44,8 +44,14 @@ final class Remote {
                 return "{\"do\":\"power\",\"on\":true}";
             case "off":
                 return "{\"do\":\"power\",\"on\":false}";
+            case "toggle":
+                return "{\"do\":\"power\"}";
             case "prev":
                 return "{\"do\":\"list_prev\"}";
+            case "spark_up":
+                return "{\"do\":\"spark_step\",\"delta\":10}";
+            case "spark_down":
+                return "{\"do\":\"spark_step\",\"delta\":-10}";
             case "random":
                 return "{\"do\":\"mood\",\"name\":\"Aléatoire\"}";
             default:
@@ -61,7 +67,7 @@ final class Remote {
         if (base.isEmpty()) return false;
         try {
             String cookie = remote ? p.getString("cookie", "") : "";
-            String[] got = new String[1];
+            String[] got = new String[2];
             int code = post(base, body, cookie, got);
             if (code == 403 && remote) {
                 // pas encore (ou plus) autorisé : on se présente avec le code
@@ -71,6 +77,19 @@ final class Remote {
                     cookie = got[0];
                     p.edit().putString("cookie", cookie).apply();
                     code = post(base, body, cookie, got);
+                }
+            }
+            if (code == 200 && got[1] != null) {
+                // le moteur renvoie son état : on garde la valeur du scintillement
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("\"spark_pct\"\\s*:\\s*(\\d+)").matcher(got[1]);
+                if (m.find()) {
+                    p.edit().putInt("spark", Integer.parseInt(m.group(1))).apply();
+                }
+                java.util.regex.Matcher l = java.util.regex.Pattern
+                        .compile("\"lit\"\\s*:\\s*(true|false)").matcher(got[1]);
+                if (l.find()) {
+                    p.edit().putBoolean("lit", "true".equals(l.group(1))).apply();
                 }
             }
             return code == 200;
@@ -107,11 +126,16 @@ final class Remote {
             }
             InputStream in = code < 400 ? conn.getInputStream() : conn.getErrorStream();
             if (in != null) {
+                java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
                 byte[] buffer = new byte[4096];
-                while (in.read(buffer) >= 0) {
-                    // on vide la réponse
+                int n;
+                while ((n = in.read(buffer)) >= 0) {
+                    if (all.size() < 400000) all.write(buffer, 0, n);
                 }
                 in.close();
+                if (setCookie != null && setCookie.length > 1) {
+                    setCookie[1] = all.toString("UTF-8");
+                }
             }
             return code;
         } finally {

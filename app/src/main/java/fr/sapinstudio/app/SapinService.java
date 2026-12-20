@@ -45,7 +45,10 @@ public class SapinService extends Service {
             // bouton de la notification : précédent, suivant ou ambiance au hasard
             final String what = intent.getStringExtra("what");
             final Context app = getApplicationContext();
-            new Thread(() -> Remote.send(app, Remote.json(what == null ? "next" : what))).start();
+            new Thread(() -> {
+                Remote.send(app, Remote.json(what == null ? "next" : what));
+                if (what != null && what.startsWith("spark")) Notif.refresh(app);
+            }).start();
             if (started) {
                 return START_STICKY;
             }
@@ -66,15 +69,26 @@ public class SapinService extends Service {
                 } catch (Throwable e) {
                     Log.e("SapinStudio", "Démarrage impossible", e);
                 }
+                // la couleur du bouton de la notification suit l'état du sapin
+                // (plages horaires, minuteur…), même appli fermée
+                final Context app = getApplicationContext();
+                while (true) {
+                    try {
+                        Thread.sleep(10000);
+                        boolean before = Remote.prefs(app).getBoolean("lit", false);
+                        Remote.send(app, "{\"do\":\"spark_step\",\"delta\":0}");
+                        if (before != Remote.prefs(app).getBoolean("lit", false)) {
+                            Notif.refresh(app);
+                        }
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (RuntimeException ignored) {
+                        // on réessaie au prochain tour
+                    }
+                }
             }).start();
         }
         return START_STICKY;
-    }
-
-    private PendingIntent order(String what, int code) {
-        return PendingIntent.getService(this, code,
-                new Intent(this, SapinService.class).setAction(ORDER).putExtra("what", what),
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private com.chaquo.python.PyObject python() {
@@ -99,34 +113,7 @@ public class SapinService extends Service {
     }
 
     private void showNotification() {
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            manager.createNotificationChannel(new NotificationChannel(
-                    CHANNEL, "Sapin Studio", NotificationManager.IMPORTANCE_LOW));
-            builder = new Notification.Builder(this, CHANNEL);
-        } else {
-            builder = new Notification.Builder(this);
-        }
-        PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent stop = PendingIntent.getService(this, 1,
-                new Intent(this, SapinService.class).setAction(STOP),
-                PendingIntent.FLAG_IMMUTABLE);
-        RemoteViews buttons = new RemoteViews(getPackageName(), R.layout.notif);
-        buttons.setOnClickPendingIntent(R.id.n_prev, order("prev", 2));
-        buttons.setOnClickPendingIntent(R.id.n_next, order("next", 3));
-        buttons.setOnClickPendingIntent(R.id.n_random, order("random", 4));
-        buttons.setOnClickPendingIntent(R.id.n_stop, stop);
-        Notification notification = builder
-                .setSmallIcon(R.drawable.icone)
-                .setContentTitle("Sapin Studio")
-                .setContentText("Le sapin est piloté par ce téléphone")
-                .setContentIntent(open)
-                .setOngoing(true)
-                .setStyle(new Notification.DecoratedCustomViewStyle())
-                .setCustomContentView(buttons)
-                .build();
+        Notification notification = Notif.build(this, false);
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);

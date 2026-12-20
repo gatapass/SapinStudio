@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center"
+    android:orientation="horizontal">
+
+    <TextView
+        android:id="@+id/n_prev"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_margin="3dp"
+        android:layout_weight="1"
+        android:background="@drawable/btn_bg"
+        android:gravity="center"
+        android:text="⏮"
+        android:textColor="#ffffff"
+        android:textSize="18sp" />
+
+    <TextView
+        android:id="@+id/n_next"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_margin="3dp"
+        android:layout_weight="1"
+        android:background="@drawable/btn_bg"
+        android:gravity="center"
+        android:text="⏭"
+        android:textColor="#ffffff"
+        android:textSize="18sp" />
+
+    <TextView
+        android:id="@+id/n_random"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_margin="3dp"
+        android:layout_weight="1"
+        android:background="@drawable/btn_bg"
+        android:gravity="center"
+        android:text="🎲"
+        android:textColor="#ffffff"
+        android:textSize="18sp" />
+
+    <ImageView
+
+        android:id="@+id/n_open"
+
+        android:layout_width="0dp"
+
+        android:layout_height="40dp"
+
+        android:layout_margin="3dp"
+
+        android:layout_weight="1"
+
+        android:background="@drawable/btn_bg"
+
+        android:contentDescription="Ouvrir Sapin Studio"
+
+        android:padding="5dp"
+
+        android:scaleType="fitCenter"
+
+        android:src="@drawable/icone" />
+
+    <ImageView
+        android:id="@+id/n_stop"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_margin="3dp"
+        android:layout_weight="1"
+        android:background="@drawable/btn_stop_bg"
+        android:contentDescription="Allumer ou éteindre"
+        android:padding="9dp"
+        android:src="@drawable/ic_power" />
+</LinearLayout>
