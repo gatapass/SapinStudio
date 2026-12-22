@@ -31,6 +31,7 @@ Set up your Twinkly garlands and **map them in the official Twinkly app first** 
 - Built-in **GIF generator** for the Twinkly app, working offline.
 - Custom colors with a rainbow slider, a white slider and a live preview bubble while you drag.
 - **Frames per second** setting (10 to 60, 30 by default) if your tree stutters, with a Diagnostic card showing real speed and the rate your garlands announce, and a **Test smoothness** button that tells whether the phone or the network is to blame.
+- Many ready-made **colour harmonies**, soft and bold, including a large vivid set, used by random effects, lists and moods.
 - **Global and night brightness** sliders.
 - Collapsible sections with clear banners, a Garlands tab organized in blocks, 6 languages (French, English, Spanish, German, Portuguese, Italian).
 - Update check against this releases page: automatic at launch (at most once a day, can be switched off in the Garlands tab or on the welcome card) and manual with a button. A banner tells you when a newer version exists.
