@@ -23,7 +23,7 @@ Set up your Twinkly garlands and **map them in the official Twinkly app first** 
 - **Schedule**: several time slots (they may overlap, the brightest wins), each for chosen **days of the week**, each Day or Night, each launching a playlist, DJ mode, or leaving things as they are. Slots can be duplicated; outside the slots the tree stays off.
 - **Turn on automatically at startup**, resuming what was playing, and an optional **countdown on December 31** that ends on fireworks at midnight.
 - **Previous / next effect** buttons always visible above the tabs, a **sleep timer** and **notification buttons** (previous, next, random mood, open the app with its logo, twinkle − / +, on / off). The twinkle level starts at 50 % in the Random tab and in the quick moods. Outside a schedule slot, the On / Off button still lights the tree until the next slot change. The notification button switches the tree on or off for real (green when lit, red when off, like the sleep timer), without closing the app, so schedules keep working.
-- **Use the app as a remote control** on a second Android phone, instead of the browser (the browser remote still works for iPhones and any other device).
+- **Use the app as a remote control** on a second Android phone, instead of the browser (the browser remote still works for iPhones and any other device). If the other phone cannot be found, the app says so and lets you leave this mode.
 - **Remote control** from another device on the same Wi-Fi, protected by a 4-digit code.
 - **Full backup and restore** in one file, plus export/import of favorites, lists and shows.
 - **Several garlands** combined into one tree; a garland that drops off Wi-Fi is reconnected automatically.
