@@ -18,7 +18,7 @@ Set up your Twinkly garlands and **map them in the official Twinkly app first** 
 - **Sparkles** on top of any effect: several colors (mixed or one after another), styles (random, sweep, wave, pulses), direction and softness.
 - Up to **3 layers** per effect, with blend modes.
 - **Playlists** of up to 1000 effects with transitions, saved shows, shuffle, total duration. Slow effects always play at least one full cycle in generated lists.
-- **Random shows** generator (draws from 45 color harmonies, soft and bold, with more green and red for Christmas; uses sparkle styles, up to 5 colors per effect and varied band spacing). With automatic durations, the calm/lively slider sets effect length from about 1 minute down to 30 seconds. Music-family effects (they need the microphone) are left out of random draws unless you tick them.
+- **Random shows** generator (draws from more than 110 color harmonies, soft and bold, with more green and red for Christmas; uses sparkle styles, up to 5 colors per effect and varied band spacing). With automatic durations, the calm/lively slider sets effect length from about 1 minute down to 30 seconds. Music-family effects (they need the microphone) are left out of random draws unless you tick them.
 - **DJ mode**: reacts to the music through the phone microphone and picks effects by itself.
 - **Schedule**: several time slots (they may overlap, the brightest wins), each for chosen **days of the week**, each Day or Night, each launching a playlist, DJ mode, or leaving things as they are. Slots can be duplicated; outside the slots the tree stays off.
 - **Turn on automatically at startup**, resuming what was playing, and an optional **countdown on December 31** that ends on fireworks at midnight.
@@ -31,7 +31,7 @@ Set up your Twinkly garlands and **map them in the official Twinkly app first** 
 - Built-in **GIF generator** for the Twinkly app, working offline.
 - Custom colors with a rainbow slider, a white slider and a live preview bubble while you drag.
 - **Frames per second** setting (10 to 60, 30 by default) if your tree stutters, with a Diagnostic card showing real speed and the rate your garlands announce, and a **Test smoothness** button that tells whether the phone or the network is to blame.
-- Many ready-made **colour harmonies**, soft and bold, including a large vivid set, used by random effects, lists and moods.
+- **Steady animation**: computing and sending frames comes before the screen, saving and monitoring, which all work in the background.
 - **Global and night brightness** sliders.
 - Collapsible sections with clear banners, a Garlands tab organized in blocks, 6 languages (French, English, Spanish, German, Portuguese, Italian).
 - Update check against this releases page: automatic at launch (at most once a day, can be switched off in the Garlands tab or on the welcome card) and manual with a button. A banner tells you when a newer version exists.
