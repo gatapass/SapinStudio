@@ -27,6 +27,7 @@ public class SapinService extends Service {
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private WifiManager.WifiLock fastLock;
     private WifiManager.MulticastLock multicastLock;
     private boolean started;
 
@@ -108,6 +109,12 @@ public class SapinService extends Service {
                 .getSystemService(Context.WIFI_SERVICE);
         wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "sapin:wifi");
         wifiLock.acquire();
+        if (Build.VERSION.SDK_INT >= 29) {
+            // faible latence : agit écran allumé, appli au premier plan ;
+            // l'autre verrou reste pour l'écran éteint
+            fastLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "sapin:direct");
+            fastLock.acquire();
+        }
         multicastLock = wifi.createMulticastLock("sapin:recherche");
         multicastLock.acquire();
     }
@@ -134,6 +141,7 @@ public class SapinService extends Service {
             }
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
             if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+            if (fastLock != null && fastLock.isHeld()) fastLock.release();
             if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
             stopForeground(true);
             stopSelf();
