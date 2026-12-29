@@ -35,6 +35,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileAnswer;
     private PermissionRequest micRequest;
     private byte[] pendingFile;
+    /** Numéro de l'essai de connexion en cours : les réponses plus anciennes sont ignorées. */
+    private volatile int attempt;
 
     /** Enregistre un fichier (export de listes, GIF...) via le sélecteur Android. */
     public class SaveBridge {
@@ -68,6 +70,53 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isOn() {
             return Remote.on(MainActivity.this);
+        }
+
+        /** Bouton « Réessayer » de l'écran « Sapin introuvable ». */
+        @JavascriptInterface
+        public void retry() {
+            runOnUiThread(MainActivity.this::connectRemote);
+        }
+
+        /** Ouvre le jeu Sapinova. « close » : Sapin Studio ne sert à rien en ce
+         *  moment (ni direct, ni télécommande), il se ferme derrière le jeu. */
+        @JavascriptInterface
+        public void game(boolean close, String lang) {
+            runOnUiThread(() -> {
+                startActivity(new Intent(MainActivity.this, JeuActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(JeuActivity.ALONE, close)
+                        .putExtra(JeuActivity.LANG, lang));
+                if (close && !Remote.on(MainActivity.this)) {
+                    web.postDelayed(() -> {     // le jeu s'affiche d'abord
+                        startService(new Intent(MainActivity.this, SapinService.class)
+                                .setAction(SapinService.STOP)
+                                .putExtra(SapinService.GAME, true));
+                        finishAndRemoveTask();
+                    }, 700);
+                }
+            });
+        }
+
+        /** Ferme tout, comme « Forcer l'arrêt » : écran, moteur et notification. */
+        @JavascriptInterface
+        public void quit() {
+            runOnUiThread(() -> {
+                boolean engine = !Remote.on(MainActivity.this);
+                if (engine) {
+                    startService(new Intent(MainActivity.this, SapinService.class)
+                            .setAction(SapinService.STOP));
+                } else {
+                    clearRemoteNotification();
+                }
+                finishAndRemoveTask();      // disparaît aussi des applis récentes
+                if (!engine) {
+                    new Thread(() -> {
+                        SapinService.pause(500);
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    }).start();
+                }
+            });
         }
 
         /** Quitte le mode télécommande (case décochée dans Automatismes). */
@@ -111,6 +160,107 @@ public class MainActivity extends Activity {
         NotificationManager manager =
                 (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         manager.cancel(2);
+    }
+
+    /** Mode télécommande : cherche l'autre téléphone sans laisser l'écran noir. */
+    private void connectRemote() {
+        if (isDestroyed() || !Remote.on(this)) return;
+        final int mine = ++attempt;
+        final String url = Remote.url(this);
+        remotePage(0, false);
+        new Thread(() -> {
+            final int code = Remote.probe(url);
+            runOnUiThread(() -> {
+                if (mine != attempt || isDestroyed() || !Remote.on(this)) return;
+                if (code == 200) {
+                    web.loadUrl(url);
+                } else {
+                    remoteMissing(code == 403);
+                }
+            });
+        }).start();
+    }
+
+    /** Autre téléphone absent : on l'explique, et on réessaie seul de temps en temps. */
+    private void remoteMissing(boolean refused) {
+        final int mine = ++attempt;
+        remotePage(refused ? 2 : 1, true);
+        final String url = Remote.url(this);
+        new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (mine != attempt || isDestroyed()) return;
+                if (Remote.probe(url) == 200) {
+                    runOnUiThread(() -> {
+                        if (mine == attempt && !isDestroyed()) connectRemote();
+                    });
+                    return;
+                }
+            }
+        }).start();
+    }
+
+    /** Textes : connexion, introuvable, refusé, conseil, réessayer, quitter. */
+    private String[] remoteTexts() {
+        switch (java.util.Locale.getDefault().getLanguage()) {
+            case "fr":
+                return new String[]{"Connexion au sapin...",
+                    "Sapin introuvable",
+                    "La télécommande est désactivée sur l'autre téléphone",
+                    "Ce téléphone sert de télécommande. Vérifie que tu es sur le même Wi-Fi que l'autre téléphone et que Sapin Studio y est ouvert.",
+                    "Réessayer", "Quitter le mode télécommande"};
+            case "es":
+                return new String[]{"Conectando con el árbol...",
+                    "Árbol no encontrado",
+                    "El mando a distancia está desactivado en el otro teléfono",
+                    "Este teléfono sirve de mando a distancia. Comprueba que estás en la misma Wi-Fi que el otro teléfono y que Sapin Studio está abierto en él.",
+                    "Reintentar", "Salir del modo mando a distancia"};
+            case "de":
+                return new String[]{"Verbindung zum Baum...",
+                    "Baum nicht gefunden",
+                    "Die Fernbedienung ist auf dem anderen Telefon ausgeschaltet",
+                    "Dieses Telefon dient als Fernbedienung. Prüfe, ob du im selben WLAN wie das andere Telefon bist und Sapin Studio dort geöffnet ist.",
+                    "Erneut versuchen", "Fernbedienungsmodus beenden"};
+            case "pt":
+                return new String[]{"Conectando à árvore...",
+                    "Árvore não encontrada",
+                    "O controle remoto está desativado no outro telefone",
+                    "Este telefone serve de controle remoto. Verifique se você está no mesmo Wi-Fi que o outro telefone e se o Sapin Studio está aberto nele.",
+                    "Tentar de novo", "Sair do modo controle remoto"};
+            case "it":
+                return new String[]{"Connessione all'albero...",
+                    "Albero non trovato",
+                    "Il telecomando è disattivato sull'altro telefono",
+                    "Questo telefono fa da telecomando. Controlla di essere sullo stesso Wi-Fi dell'altro telefono e che Sapin Studio sia aperto lì.",
+                    "Riprova", "Esci dalla modalità telecomando"};
+            default:
+                return new String[]{"Connecting to the tree...",
+                    "Tree not found",
+                    "Remote control is turned off on the other phone",
+                    "This phone is used as a remote control. Check that you are on the same Wi-Fi as the other phone and that Sapin Studio is open on it.",
+                    "Try again", "Leave remote control mode"};
+        }
+    }
+
+    private void remotePage(int title, boolean help) {
+        String[] t = remoteTexts();
+        String button = "display:block;width:100%;margin:14px 0;padding:18px;border:0;"
+                + "border-radius:14px;color:#fff;font:18px sans-serif;background:";
+        web.loadDataWithBaseURL(null, "<html><head><meta name='viewport' "
+                + "content='width=device-width,initial-scale=1'></head>"
+                + "<body style='background:#0d0f1c;color:#fff;font:18px sans-serif;"
+                + "text-align:center;padding:26vh 24px 0;margin:0'>"
+                + "<div style='font-size:24px;margin-bottom:18px'>🎄 " + t[title] + "</div>"
+                + (help ? "<p style='color:#b9bde0;line-height:1.45'>" + t[3] + "</p>"
+                    + "<button style='" + button + "#4f55d8' onclick='AndroidRemote.retry()'>"
+                    + t[4] + "</button>"
+                    + "<button style='" + button + "#2a2e52' onclick='AndroidRemote.disable()'>"
+                    + t[5] + "</button>" : "")
+                + "</body></html>", "text/html", "utf-8", null);
     }
 
     private String target() {
@@ -168,12 +318,22 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
                 // Le moteur met quelques secondes à démarrer : on réessaie
-                if (request.isForMainFrame()) {
+                if (request.isForMainFrame() && Remote.on(MainActivity.this)) {
+                    remoteMissing(false);
+                } else if (request.isForMainFrame()) {
                     view.loadDataWithBaseURL(null, "<body style='background:#0d0f1c;color:#fff;"
                             + "font:20px sans-serif;text-align:center;padding-top:40vh'>"
-                            + (Remote.on(MainActivity.this) ? "Connexion au sapin..." : "Démarrage...")
+                            + "Démarrage..."
                             + "</body>", "text/html", "utf-8", null);
-                    view.postDelayed(() -> view.loadUrl(target()), Remote.on(MainActivity.this) ? 2500 : 1000);
+                    view.postDelayed(() -> view.loadUrl(target()), 1000);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // télécommande : « retour » ne doit pas ramener à l'écran d'attente
+                if (Remote.on(MainActivity.this) && Remote.url(MainActivity.this).equals(url)) {
+                    view.clearHistory();
                 }
             }
         });
@@ -211,7 +371,7 @@ public class MainActivity extends Activity {
         if (Remote.on(this)) {
             // simple télécommande : pas de moteur sur ce téléphone
             setContentView(web);
-            web.loadUrl(target());
+            connectRemote();
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
                     Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -293,6 +453,12 @@ public class MainActivity extends Activity {
                     WebChromeClient.FileChooserParams.parseResult(result, data));
             fileAnswer = null;
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        attempt++;      // arrête la recherche de l'autre téléphone
+        super.onDestroy();
     }
 
     @Override

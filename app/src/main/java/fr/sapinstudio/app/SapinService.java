@@ -1,5 +1,6 @@
 package fr.sapinstudio.app;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -22,6 +23,8 @@ import com.chaquo.python.android.AndroidPlatform;
 /** Fait tourner le moteur d'effets, même écran éteint. */
 public class SapinService extends Service {
     static final String STOP = "fr.sapinstudio.app.STOP";
+    /** Avec STOP : le jeu vient de s'ouvrir, il ne faut pas le fermer. */
+    static final String GAME = "game";
     static final String ORDER = "fr.sapinstudio.app.ORDER";
     private static final String CHANNEL = "sapin";
 
@@ -39,6 +42,12 @@ public class SapinService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && STOP.equals(intent.getAction())) {
+            // depuis la notification : l'écran disparaît aussi des applis récentes
+            for (ActivityManager.AppTask task : ((ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE)).getAppTasks()) {
+                if (intent.getBooleanExtra(GAME, false) && isGame(task)) continue;
+                task.finishAndRemoveTask();
+            }
             quit();
             return START_NOT_STICKY;
         }
@@ -130,7 +139,24 @@ public class SapinService extends Service {
     }
 
     /** Rend la main à la guirlande puis ferme complètement l'application. */
+    private static boolean isGame(ActivityManager.AppTask task) {
+        try {
+            ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+            return info != null && info.baseIntent != null
+                    && info.baseIntent.getComponent() != null
+                    && JeuActivity.class.getName().equals(
+                            info.baseIntent.getComponent().getClassName());
+        } catch (RuntimeException e) {
+            return true;        // tâche disparue entre-temps
+        }
+    }
+
     private void quit() {
+        new Thread(() -> {
+            // guirlande injoignable : on ferme quand même au bout de 6 secondes
+            pause(6000);
+            end();
+        }).start();
         new Thread(() -> {
             try {
                 if (Python.isStarted()) {
@@ -143,9 +169,25 @@ public class SapinService extends Service {
             if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
             if (fastLock != null && fastLock.isHeld()) fastLock.release();
             if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
-            stopForeground(true);
-            stopSelf();
-            Process.killProcess(Process.myPid());
+            pause(400);     // l'écran a le temps de se fermer
+            end();
         }).start();
+    }
+
+    /** Service déclaré arrêté avant la fin, sinon Android le relancerait. */
+    private void end() {
+        stopForeground(true);
+        stopSelf();
+        ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancelAll();
+        pause(100);
+        Process.killProcess(Process.myPid());
+    }
+
+    static void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            // on continue
+        }
     }
 }

@@ -59,6 +59,22 @@ final class Remote {
         }
     }
 
+    /** L'autre téléphone répond-il ? Code HTTP, ou 0 s'il est injoignable (4 s au plus
+     *  pour la connexion). À appeler hors du fil principal. */
+    static int probe(String address) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(address).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            return conn.getResponseCode();
+        } catch (Exception e) {
+            return 0;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     /** À appeler hors du fil principal. */
     static boolean send(Context c, String body) {
         SharedPreferences p = prefs(c);

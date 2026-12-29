@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.view.View;
 import android.widget.RemoteViews;
 
 /** La notification : effet précédent/suivant, ambiance au hasard, scintillement, ouvrir, arrêter. */
@@ -50,7 +51,7 @@ final class Notif {
         small.setOnClickPendingIntent(R.id.n_stop, stop);
         small.setInt(R.id.n_stop, "setBackgroundResource", stopBg);
 
-        // vue dépliée : trois lignes
+        // vue dépliée : trois lignes, puis la fermeture complète
         RemoteViews big = new RemoteViews(c.getPackageName(), R.layout.notif);
         big.setOnClickPendingIntent(R.id.n_prev, NotifReceiver.press(c, "prev", 21));
         big.setOnClickPendingIntent(R.id.n_next, NotifReceiver.press(c, "next", 22));
@@ -63,6 +64,13 @@ final class Notif {
         big.setInt(R.id.n_stop, "setBackgroundResource", stopBg);
         big.setTextViewText(R.id.n_stop, lit ? "● Allumé : toucher pour éteindre"
                 : "Éteint : toucher pour allumer");
+        if (remote) {
+            big.setViewVisibility(R.id.n_quit, View.GONE);
+        } else {
+            big.setOnClickPendingIntent(R.id.n_quit, PendingIntent.getService(c, 27,
+                    new Intent(c, SapinService.class).setAction(SapinService.STOP),
+                    PendingIntent.FLAG_IMMUTABLE));
+        }
 
         return builder
                 .setSmallIcon(R.drawable.icone)
