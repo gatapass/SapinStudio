@@ -4,7 +4,12 @@ import base64
 import bisect
 import zlib
 import colorsys
+import collections
+import copy
 import concurrent.futures
+import gc
+import uuid
+import http.client
 import json
 import math
 import os
@@ -13,7 +18,9 @@ import re
 import secrets
 import random
 import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -21,28 +28,69 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HTTP_PORT = 80
-VERSION = "1.08"
+VERSION = "1.10"
 RELEASES = "https://github.com/gatapass/SapinStudio/releases/latest"
 RELEASE_API = "https://api.github.com/repos/gatapass/SapinStudio/releases/latest"
 UDP_FRAMES = 7777
 UDP_DISCOVERY = 5555
-FPS = 30
+FPS = 20            # cadence quand les guirlandes n'annoncent rien
+PRELOAD_MAX = 2000
+CUTS = ("check", "memory", "file")
+# demandes qui ne changent rien à ce que montre le sapin
+CUT_NAMES = {"check": "interrogation", "memory": "ménage", "file": "fichier"}
+QUIET = ("ping", "stutter", "cut", "autoupd", "autostart", "welcome", "update",
+         "remote", "hits_clear", "fav_rename", "fav_save")
+SENDMODES = ("pauses", "tour", "bloc")
+FPS_LIMIT = 30      # jamais plus d'images par seconde
+
+
+def auto_fps(rates):
+    """Cadence d'envoi : juste sous celle de la guirlande la plus lente (14,79 : 14,7).
+    Au-dessus de ce qu'elles savent afficher, elles sautent des images."""
+    good = []
+    for r in rates:
+        try:
+            r = float(r)
+        except (TypeError, ValueError):
+            continue
+        if 5 <= r <= 200:
+            good.append(r)
+    return max(8.0, min(FPS_LIMIT, math.floor(min(good) * 9.95) / 10)) if good else FPS
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 # ---------------------------------------------------------------- Twinkly
-def http_json(ip, path, data=None, token=None, timeout=4):
+def http_json(ip, path, data=None, token=None, timeout=4, method=None):
     url = "http://%s:%d/xled/v1/%s" % (ip, HTTP_PORT, path)
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Auth-Token"] = token
-    body = None if data is None else json.dumps(data).encode()
-    req = urllib.request.Request(url, data=body, headers=headers)
+    # liste de lecture sans espaces : elle peut être longue pour une guirlande
+    body = None if data is None else json.dumps(
+        data, separators=(",", ":") if path == "playlist" else None).encode()
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
     with _opener.open(req, timeout=timeout) as rep:
         return json.loads(rep.read().decode("utf-8", "replace"))
 
 
 SERVER_PORT = 0
+
+
+def thread_priority(level):
+    """Priorité du fil en cours (-20 la plus forte, 0 normale) ; sans effet si refusée."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), level)
+    except (OSError, AttributeError, PermissionError):
+        pass
+
+
+def precise_sleep():
+    """Demande à Android de réveiller ce fil à l'heure, même en arrière-plan."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(29, 100000, 0, 0, 0)    # PR_SET_TIMERSLACK, 0,1 ms
+    except Exception:
+        pass
 
 
 def lan_ip():
@@ -127,6 +175,97 @@ def discover(wait=2.0):
         return sorted(r for r in results if r)
 
 
+class Burst:
+    """Envoie tous les morceaux d'une image, pour toutes les guirlandes, en un
+    seul appel au système (sendmmsg). Envoyés un par un, un autre fil (calcul,
+    écran) pouvait s'intercaler entre deux morceaux : la fin de l'image
+    arrivait alors en retard, au hasard, et le sapin saccadait."""
+
+    def __init__(self):
+        self.call = None
+        try:
+            import ctypes as c
+
+            class Iovec(c.Structure):
+                _fields_ = [("base", c.c_char_p), ("len", c.c_size_t)]
+
+            class Msghdr(c.Structure):
+                _fields_ = [("name", c.c_void_p), ("namelen", c.c_uint32),
+                            ("iov", c.POINTER(Iovec)), ("iovlen", c.c_size_t),
+                            ("control", c.c_void_p), ("controllen", c.c_size_t),
+                            ("flags", c.c_int)]
+
+            class Mmsghdr(c.Structure):
+                _fields_ = [("hdr", Msghdr), ("sent", c.c_uint)]
+            self.c, self.Iovec, self.Mmsghdr = c, Iovec, Mmsghdr
+            call = c.CDLL(None, use_errno=True).sendmmsg
+            call.argtypes = [c.c_int, c.POINTER(Mmsghdr), c.c_uint, c.c_int]
+            call.restype = c.c_int
+            self.call = call
+        except Exception:
+            pass                    # système sans sendmmsg : envoi classique
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addr = {}
+
+    def address(self, ip):
+        if ip not in self.addr:             # sockaddr_in
+            self.addr[ip] = self.c.create_string_buffer(
+                struct.pack("=H", socket.AF_INET) + struct.pack(">H", UDP_FRAMES)
+                + socket.inet_aton(ip) + bytes(8), 16)
+        return self.c.cast(self.addr[ip], self.c.c_void_p)
+
+    def spaced(self, items):
+        """Un morceau après l'autre, avec une petite pause entre deux : les
+        guirlandes perdent des morceaux quand tout arrive d'un coup."""
+        for ip, data in items:
+            self.sock.sendto(data, (ip, UDP_FRAMES))
+            time.sleep(.0004)
+
+    def send(self, items):
+        """items : [(ip, morceau)]. Renvoie True si tout est parti en un bloc."""
+        done = 0
+        if self.call and items:
+            c, n = self.c, len(items)
+            iov, msgs = (self.Iovec * n)(), (self.Mmsghdr * n)()
+            for i, (ip, data) in enumerate(items):
+                iov[i].base, iov[i].len = data, len(data)
+                h = msgs[i].hdr
+                h.name = self.address(ip)
+                h.namelen, h.iov, h.iovlen = 16, c.pointer(iov[i]), 1
+            done = max(0, self.call(self.sock.fileno(), msgs, n, 0))
+            if done == n:
+                return True
+        for ip, data in items[done:]:
+            self.sock.sendto(data, (ip, UDP_FRAMES))
+        return False
+
+
+class FilmError(Exception):
+    """La guirlande refuse un film, avec la raison en clair."""
+
+
+def loop_frames(frames, low, high, blend):
+    """Coupe une suite d'images (octets) en une boucle sans raccord visible :
+    on cherche, entre low et high images, la fin qui ressemble le plus au début,
+    puis on fond l'une dans l'autre. « frames » contient high + blend images."""
+    first = frames[0]
+    step = max(1, len(first) // 600)
+    ref = first[::step]
+    best = min(range(max(blend + 1, low), max(blend + 1, high) + 1),
+               key=lambda n: sum(abs(a - b) for a, b in zip(frames[n][::step], ref)))
+    out = list(frames[:best])
+    for i in range(blend):
+        k = (i + 1) / (blend + 1)
+        out[i] = bytes([int(a + (b - a) * k + .5)
+                        for a, b in zip(frames[best + i], frames[i])])
+    return out
+
+
+FILM_MAX = 30       # films permis tant que les guirlandes ne sont pas mesurées
+STAGES_MAX = 50     # spectacles enregistrés
+FILM_CEIL = 100     # jamais plus, même si une guirlande en accepte davantage
+
+
 class Twinkly:
     def __init__(self, ip):
         self.ip = ip
@@ -159,15 +298,94 @@ class Twinkly:
                   {"challenge-response": r.get("challenge-response", "")}, token)
         self.token = token
 
-    def call(self, path, data=None, timeout=4):
+    def call(self, path, data=None, timeout=4, method=None):
         with self.lock:
             try:
-                return http_json(self.ip, path, data, self.token, timeout)
+                return http_json(self.ip, path, data, self.token, timeout, method)
             except urllib.error.HTTPError as e:
                 if e.code != 401:
                     raise
                 self.login()
-                return http_json(self.ip, path, data, self.token, timeout)
+                return http_json(self.ip, path, data, self.token, timeout, method)
+
+    def order(self, path, data=None, timeout=20, method=None):
+        """Comme call(), mais un refus de la guirlande devient une erreur."""
+        r = self.call(path, data, timeout, method)
+        if r.get("code", 1000) != 1000:
+            raise FilmError("refus de la guirlande, code %s" % r["code"])
+        return r
+
+    # -- films gardés dans la mémoire de la guirlande
+    def films(self):
+        """Films présents, images encore libres et images au total."""
+        try:
+            r = self.order("movies")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise FilmError("cette guirlande ne sait pas garder "
+                                "plusieurs films")
+            raise
+        return (r.get("movies") or [], int(r.get("available_frames", 0)),
+                int(r.get("max_capacity", 0)))
+
+    def forget_films(self):
+        """Vide la mémoire (refusé par la guirlande pendant qu'elle joue)."""
+        self.order("led/mode", {"mode": "off"})
+        self.order("movies", method="DELETE", timeout=60)
+
+    def put_film(self, name, uid, frames, fps, progress):
+        """Range un film dans la mémoire, par petits morceaux."""
+        sheet = {"name": name, "unique_id": uid,
+                 "descriptor_type": "rgbw_raw" if self.bpl == 4 else "rgb_raw",
+                 "leds_per_frame": self.n, "frames_number": len(frames),
+                 "fps": fps}
+        try:
+            self.order("movies/new", sheet)
+        except (FilmError, urllib.error.HTTPError):
+            if fps == int(fps):
+                raise
+            # une guirlande peut refuser une cadence à virgule
+            self.order("movies/new", dict(sheet, fps=int(fps)))
+        body = b"".join(frames)
+        link = http.client.HTTPConnection(self.ip, HTTP_PORT,
+                                          timeout=60 + len(body) // 20000)
+        try:
+            link.putrequest("POST", "/xled/v1/movies/full")
+            link.putheader("X-Auth-Token", self.token)
+            link.putheader("Content-Type", "application/octet-stream")
+            link.putheader("Content-Length", str(len(body)))
+            link.endheaders()
+            for i in range(0, len(body), 8192):
+                link.send(body[i:i + 8192])
+                progress(min(1, (i + 8192) / len(body)))
+            rep = link.getresponse()
+            text = rep.read().decode("utf-8", "replace")
+        finally:
+            link.close()
+        try:
+            code = json.loads(text).get("code", rep.status)
+        except ValueError:
+            code = rep.status
+        if rep.status != 200 or code not in (200, 1000):
+            raise FilmError("film refusé, code %s" % code)
+
+    def choose_film(self, uid):
+        """Choisit le film que jouera le mode « movie »."""
+        for m in self.films()[0]:
+            if str(m.get("unique_id", "")).lower() == uid.lower():
+                try:
+                    self.order("movies/current", {"id": m["id"]})
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                    self.order("led/movies/current", {"id": m["id"]})
+                return
+        raise FilmError("film introuvable après l'envoi")
+
+    def play_film(self, uid):
+        """Joue un seul film en boucle."""
+        self.choose_film(uid)
+        self.order("led/mode", {"mode": "movie"})
 
     def layout(self):
         r = self.call("led/layout/full")
@@ -187,22 +405,30 @@ class Twinkly:
         """Vraie extinction : la guirlande s'éteint toute seule, sans envoi continu."""
         self.call("led/mode", {"mode": "off"}, timeout=3)
 
+    def pack(self, colors):
+        """Prépare les couleurs d'une image, sans rien envoyer."""
+        if self.bpl == 4:
+            return bytes([v for r, g, b in colors for v in (
+                0, int(r * 255), int(g * 255), int(b * 255))])
+        return bytes([int(v * 255) for c in colors for v in c])
+
     def send(self, colors):
-        buf = bytearray()
-        for r, g, b in colors:
-            if self.bpl == 4:
-                buf.append(0)
-            buf += bytes((int(r * 255), int(g * 255), int(b * 255)))
+        self.push(self.pack(colors))
+
+    def packets(self, buf):
+        """Les morceaux d'une image déjà préparée, prêts à partir."""
         token = base64.b64decode(self.token)
-        dest = (self.ip, UDP_FRAMES)
         if self.version == 1:
-            self.sock.sendto(b"\x01" + token + bytes((self.n & 255,)) + buf, dest)
-        elif self.version == 2:
-            self.sock.sendto(b"\x02" + token + b"\x00" + buf, dest)
-        else:
-            for i in range(0, len(buf), 900):
-                head = b"\x03" + token + b"\x00\x00" + bytes((i // 900,))
-                self.sock.sendto(head + buf[i:i + 900], dest)
+            return [b"\x01" + token + bytes((self.n & 255,)) + buf]
+        if self.version == 2:
+            return [b"\x02" + token + b"\x00" + buf]
+        return [b"\x03" + token + b"\x00\x00" + bytes((i // 900,))
+                + buf[i:i + 900] for i in range(0, len(buf), 900)]
+
+    def push(self, buf):
+        """Envoie une image déjà préparée."""
+        for p in self.packets(buf):
+            self.sock.sendto(p, (self.ip, UDP_FRAMES))
 
 
 # ---------------------------------------------------------------- Géométrie
@@ -332,7 +558,72 @@ def dim(c, k):
 
 
 def add(a, b):
-    return (min(1.0, a[0] + b[0]), min(1.0, a[1] + b[1]), min(1.0, a[2] + b[2]))
+    """Superpose deux lumières. Au-delà du maximum, on garde la teinte au lieu
+    de couper chaque couleur à part (deux roses donnaient du blanc)."""
+    r, g, v = a[0] + b[0], a[1] + b[1], a[2] + b[2]
+    m = r if r > g else g
+    m = v if v > m else m
+    if m > 1:
+        return (r / m, g / m, v / m)
+    return (r, g, v)
+
+
+def vivid(colors, light, power):
+    """Applique la luminosité et retire le blanc caché dans les couleurs :
+    les LED les font paraître plus pâles qu'à l'écran. La teinte et la
+    luminosité la plus forte ne bougent pas ; le blanc pur reste blanc."""
+    if power <= 1:
+        return [dim(c, light) for c in colors]
+    out = []
+    for r, g, b in colors:
+        m = max(r, g, b)
+        lo = min(r, g, b)
+        if 0 < lo < m:
+            k = (m - lo * (lo / m) ** (power - 1)) / (m - lo)
+            r, g, b = m - (m - r) * k, m - (m - g) * k, m - (m - b) * k
+            r, g, b = max(0.0, r), max(0.0, g), max(0.0, b)
+        out.append((r * light, g * light, b * light))
+    return out
+
+
+# Bords adoucis : une LED au bord d'une bande passe par des niveaux
+# intermédiaires au lieu de basculer d'un coup, et le mouvement glisse.
+EDGES = {"on": True}
+EDGE = .04      # largeur du bord, en part du sapin (une ou deux LED)
+# petits objets rapides : la LED monte et descend en quelques centièmes de seconde
+SOFT_TIME = {"Guirlandes empilées", "Chauves-souris", "Ascenseurs fous",
+             "Pluie de lasers", "Boule à facettes"}
+
+
+def edge(rate, fill=1.0):
+    """Largeur du bord adouci dans l'unité de la bande (0 = bord net)."""
+    if not EDGES["on"]:
+        return 0.0
+    room = .5 if fill >= 1 else min(fill, 1 - fill)
+    return min(EDGE * rate, room * .9)
+
+
+def band(v, fill, w, color):
+    """Couleur au point v d'une suite de bandes ; color(i) = couleur de la
+    bande i, fill = part allumée (1 = collées), w = largeur du bord."""
+    i = math.floor(v)
+    f = v - i
+    if w <= 0:
+        return color(i) if f <= fill else BLACK
+    h = w / 2
+    if fill >= 1:
+        if f < h:
+            return mix(color(i - 1), color(i), .5 + f / w)
+        if f > 1 - h:
+            return mix(color(i), color(i + 1), .5 - (1 - f) / w)
+        return color(i)
+    if f < h:
+        return dim(color(i), .5 + f / w)
+    if f > 1 - h:
+        return dim(color(i + 1), .5 - (1 - f) / w)
+    if f > fill - h:
+        return dim(color(i), .5 + (fill - f) / w)
+    return color(i)
 
 
 def cyc(pal, u):
@@ -359,7 +650,7 @@ def cells(g, size):
 
 def fx_bands(g, t, p, pal, s, dt):
     k = p["count"] / p["zoom"]
-    soft = p["size"] / 100
+    soft = max(p["size"] / 100, edge(k))
     out = []
     for u in g.along(p["direction"]):
         v = u * k - t * 1.5
@@ -616,7 +907,7 @@ def fx_galaxy(g, t, p, pal, s, dt):
         v = (math.atan2(dy, dx) / math.tau) * arms + r * 4 / p["zoom"] - t * .6
         k = (.5 + .5 * math.cos(v * math.tau)) ** (sharp / p["zoom"] ** .5)
         core = max(0, 1 - r / (.14 * p["zoom"]))
-        out.append(mix(dim(cyc(pal, r * 1.4 - t * .05), k), WHITE, core))
+        out.append(mix(dim(cyc(pal, r * 1.4 - t * .05), k), WHITE, core * .6))
     return out
 
 
@@ -651,7 +942,7 @@ def fx_pop(g, t, p, pal, s, dt):
             continue
         burst = age > .85
         rad = top * (1.7 if burst else .3 + age)
-        color = mix(pal[c % len(pal)], WHITE, .8 if burst else 0)
+        color = mix(pal[c % len(pal)], WHITE, .3 if burst else 0)
         for i, q in enumerate(points):
             d = math.dist(q, center)
             if d < rad:
@@ -756,7 +1047,7 @@ def fx_fairy(g, t, p, pal, s, dt):
         for k in range(length):
             u = t * .18 + f / p["count"] - k * .012
             pos = on_tree(u * math.tau * 3 + f * 2.4, u % 1)
-            c = mix(color, WHITE, .8) if k == 0 else color
+            c = mix(color, WHITE, .35) if k == 0 else color
             tw = 1 if k == 0 else random.uniform(.3, 1)
             splat(out, g, pos, .09, c, (1 - k / length) * tw)
     return out
@@ -942,7 +1233,7 @@ def fx_comets(g, t, p, pal, s, dt):
             u = t - k * .05
             y = .45 + .42 * math.sin(u * (.7 + c * .13) + c * 2)
             pos = on_tree(u * (2.2 + c * .2) + c * 1.9, y)
-            splat(out, g, pos, rad, mix(color, WHITE, .7 if k < 2 else 0),
+            splat(out, g, pos, rad, mix(color, WHITE, .25 if k < 2 else 0),
                   1 - k / length)
     return out
 
@@ -962,34 +1253,35 @@ def fx_candles(g, t, p, pal, s, dt):
 def fx_spiral(g, t, p, pal, s, dt):
     fill = max(.05, p["size"] / 100)
     turns = 1.5 / p["zoom"]
-    out = []
-    for a, y in zip(g.angle, g.y):
-        v = (a + y * turns) * p["count"] - t
-        i = math.floor(v)
-        out.append(pal[i % len(pal)] if v - i <= fill else BLACK)
-    return out
+    w = edge(p["count"] * max(1, turns), fill)
+    return [band((a + y * turns) * p["count"] - t, fill, w,
+                 lambda i: pal[i % len(pal)])
+            for a, y in zip(g.angle, g.y)]
 
 
 def fx_radar(g, t, p, pal, s, dt):
     fill = max(.05, p["size"] / 100)
     out = []
+    w = edge(p["count"], fill)
     for a in g.angle:
         v = t * .4 - a * p["count"]
+        if w and fill >= 1:
+            out.append(band(v, 1, w, lambda i: pal[-i % len(pal)]))
+            continue
         f = v % 1
         # à 100 % les faisceaux se touchent sans zone sombre
         k = (1 if fill >= 1 else 1 - (f / fill) ** 3) if f <= fill else 0
+        if f < w * .4:
+            k *= f / (w * .4)
         out.append(dim(pal[(-math.floor(v)) % len(pal)], k))
     return out
 
 
 def fx_rings(g, t, p, pal, s, dt):
     fill = max(.05, p["size"] / 100)
-    out = []
-    for d in g.center:
-        v = d * p["count"] - t
-        i = math.floor(v)
-        out.append(pal[i % len(pal)] if v - i <= fill else BLACK)
-    return out
+    w = edge(p["count"], fill)
+    return [band(d * p["count"] - t, fill, w, lambda i: pal[i % len(pal)])
+            for d in g.center]
 
 
 # -- effets de fêtes et de saisons (formes dessinées sur la face du sapin)
@@ -1200,12 +1492,25 @@ def fx_equalizer(g, t, p, pal, s, dt):
 
 def fx_ocean(g, t, p, pal, s, dt):
     k = 1 / p["zoom"]
+    soft = EDGES["on"]
     out = []
     for a, y, x in zip(g.angle, g.y, g.x):
         swell = (math.sin(a * math.tau * 2 + t * 1.3)
                  + .6 * math.sin(x * 9 * k - t * 2)) / 1.6
         level = .45 + .2 * k ** .3 * swell + .15 * math.sin(t * .5)
-        if y < level - .06:
+        if soft:
+            # eau -> écume -> noir, en glissant d'une LED à l'autre
+            up = (level - y) / EDGE + .5
+            if up <= 0:
+                out.append(BLACK)
+                continue
+            foam = (level - .06 - y) / EDGE + .5
+            c = WHITE if foam <= 0 else mix(
+                WHITE, dim(cyc(pal, y * 1.2 * k + swell * .15),
+                           .45 + .55 * min(1, y / max(.1, level))),
+                min(1, foam))
+            out.append(c if up >= 1 else dim(c, up))
+        elif y < level - .06:
             out.append(dim(cyc(pal, y * 1.2 * k + swell * .15),
                            .45 + .55 * y / max(.1, level)))
         elif y < level:
@@ -1371,10 +1676,11 @@ def fx_slices(g, t, p, pal, s, dt):
     """Des quartiers de couleur qui culbutent dans tous les sens."""
     n = p["count"] + 1
     swing = 3 * math.sin(t * .6)
+    w = edge(n)
     out = []
     for x, y, z in turned(g, t * 1.6, swing):
         v = (math.atan2(z, x) / math.tau + y * (p["zoom"] - 1) * .5) * n
-        out.append(pal[math.floor(v) % len(pal)])
+        out.append(band(v, 1, w, lambda i: pal[i % len(pal)]))
     return out
 
 
@@ -1733,7 +2039,7 @@ def fx_laser_rain(g, t, p, pal, s, dt):
 # nom : (fonction, icône, famille, curseurs, couleurs, orientation ?, défauts)
 # curseurs : count = nombre, taille = grosseur, size = réglage propre.
 RB = "rainbow"
-FAMILIES = ["Formes", "Noël", "Magie"]
+FAMILIES = ["Formes", "Noël", "Magie", "Magie 3D"]
 SPECIAL = "Spéciaux"
 EFFECTS = {}
 
@@ -2420,6 +2726,7 @@ def fx_lanes(g, t, p, pal, s, dt):
     lanes = p["count"]
     fill = max(.05, p["size"] / 100)
     freq = 4 / p["zoom"]
+    w0 = edge(freq, fill)
     across = g.y if p["direction"] in (
         "Autour du sapin", "Gauche vers droite", "Droite vers gauche",
         "Arrière vers avant", "Avant vers arrière") else g.angle
@@ -2427,8 +2734,7 @@ def fx_lanes(g, t, p, pal, s, dt):
     for u, w in zip(g.along(p["direction"]), across):
         lane = int(w * lanes) % lanes
         v = u * freq - (1 if lane % 2 == 0 else -1) * t * 1.2
-        i = math.floor(v)
-        out.append(pal[(i + lane) % len(pal)] if v - i <= fill else BLACK)
+        out.append(band(v, fill, w0, lambda i: pal[(i + lane) % len(pal)]))
     return out
 
 
@@ -2437,6 +2743,20 @@ def fx_cross_spirals(g, t, p, pal, s, dt):
     fill = max(.05, p["size"] / 100)
     turns = 1.5 / p["zoom"]
     out = []
+    soft = edge(p["count"] * max(1, turns), fill)
+    if soft:
+        for a, y in zip(g.angle, g.y):
+            v = (a + y * turns) * p["count"] - t
+            w = (a - y * turns) * p["count"] + t
+            if fill >= 1:
+                out.append(band(v, 1, soft, lambda i: pal[i % len(pal)]))
+                continue
+            over = band(v, fill, soft, lambda i: WHITE)[0]
+            top = pal[math.floor(v + soft / 2) % len(pal)]
+            low = (band(w, fill, soft, lambda j: pal[(j + 1) % len(pal)])
+                   if over < 1 else BLACK)
+            out.append(mix(low, top, over))
+        return out
     for a, y in zip(g.angle, g.y):
         v = (a + y * turns) * p["count"] - t
         w = (a - y * turns) * p["count"] + t
@@ -2509,8 +2829,6 @@ effect("Flash au rythme", fx_beatflash, "📣", MUSIC,
        "#ff0040 #00c0ff #ffd000 #40ff00")
 effect("Niveau de volume", fx_vu, "🎙️", MUSIC,
        {"taille": "Hauteur maximale"}, "#00ff00 #ffff00 #ff0000")
-
-
 
 
 # Effets dont on peut choisir le sens : nom -> (sens d'origine, choix possibles)
@@ -2591,6 +2909,12 @@ class Player:
             if self.name != "Rideau de scène":
                 g = g.oriented(way, ORIENT[self.name][0])
         out = list(EFFECTS[self.name][0](g, self.t, inner, pal, self.state, dt))
+        if EDGES["on"] and self.name in SOFT_TIME:
+            old = self.state.get("_old")
+            if old and len(old) == len(out):
+                k = 1 - math.exp(-dt / .035)
+                out = [b if a == b else mix(a, b, k) for a, b in zip(old, out)]
+            self.state["_old"] = list(out)
         lum = p.get("lum", 100)
         if lum < 100:
             k = lum / 100
@@ -2861,6 +3185,28 @@ def migrate(name):
     return name
 
 
+ALIASES = {"Ondes du centre", "Ondes depuis le centre", "Boule disco",
+           "Sablier de sable", "Sablier liquide"}
+
+
+def without_gone(o):
+    """Ôte les effets qui n'existent plus d'une liste, d'un spectacle ou d'une
+    sauvegarde ; un élément qui n'a plus d'effet disparaît."""
+    if isinstance(o, list):
+        kept = [without_gone(x) for x in o]
+        return [x for x in kept if x is not None]
+    if not isinstance(o, dict):
+        return o
+    name = o.get("effect")
+    if isinstance(name, str) and name not in ALIASES \
+            and migrate(name) not in EFFECTS:
+        return None
+    out = {k: v if k == "memory" else without_gone(v) for k, v in o.items()}
+    if o.get("layers") and not out.get("layers"):
+        return None
+    return out
+
+
 MULTI_FX = {"Plasma", "Dégradé qui défile", "Aurore boréale", "Lampe à lave",
             "Galaxie", "Océan", "Vitrail", "Kaléidoscope", "Rideau de scène",
             "Gelée tremblotante", "Tunnel de lumière", "Spectre musical",
@@ -2937,6 +3283,2274 @@ PALETTES = ["#ff0000 #ffffff #00ff00", "#00c0ff #0040ff #ffffff",
             "#00ff60 #00c0ff #8000ff", "rainbow", "rainbow #ffffff",
             "#ffd040 #ff0000", "#ff0080 #ffc000 #00ffc0"]
 # ---------------------------------------------------------------- Thèmes
+# ---- Magie 3D : des effets dessinés dans le volume du sapin
+def _wrap(d):
+    """Écart d'angle en tours, ramené entre -0,5 et 0,5."""
+    return (d + .5) % 1 - .5
+
+
+def _ease(x):
+    x = 0.0 if x < 0 else 1.0 if x > 1 else x
+    return x * x * (3 - 2 * x)
+
+
+def _clamp(x):
+    return 0.0 if x < 0 else 1.0 if x > 1 else x
+
+
+def _radius(g):
+    """Distance de chaque LED au tronc, comparée au bord du sapin à sa hauteur."""
+    if "rim" not in g._cache:
+        g._cache["rim"] = [math.hypot(x - .5, z - .5) for x, z in zip(g.x, g.z)]
+    return g._cache["rim"]
+
+
+def _near(g, pos, rad):
+    order, ys, pts = by_height(g)
+    return [order[j] for j in range(bisect.bisect_left(ys, pos[1] - rad),
+                                    bisect.bisect_right(ys, pos[1] + rad))
+            if math.dist(pts[order[j]], pos) < rad]
+
+
+def _embers(g, s, dt, out, life):
+    """Petites braises : des LED allumées par le passage, qui s'éteignent."""
+    keep = {}
+    for i, (c, age) in s.setdefault("embers", {}).items():
+        age += dt / life
+        if age < 1 and i < g.n:
+            keep[i] = (c, age)
+            out[i] = add(out[i], dim(c, (1 - age) ** 1.5
+                                     * (.6 + .4 * math.sin(i * 7 + age * 40))))
+    s["embers"] = keep
+    return keep
+
+
+def fx_dragon(g, t, p, pal, s, dt):
+    """Un dragon de lumière vole autour du sapin et sème des braises."""
+    out = [BLACK] * g.n
+    heads = max(1, min(4, p["count"]))
+    length = int(16 + 10 * p["zoom"])
+    trail = _embers(g, s, dt, out, 1.4)
+    for h in range(heads):
+        way = 1 if h % 2 == 0 else -1
+
+        def spot(u):
+            y = .44 + .36 * math.sin(u * .62 + h * 2.1) + .05 * math.sin(u * 2.9)
+            return on_tree(way * u * 1.9 + h * math.tau / heads, max(.03, y))
+        head = t * .95
+        for k in range(length):
+            f = k / length
+            c = cyc(pal, f * .9 + h * .37)
+            wave = 1 if k == 0 else .72 + .28 * math.sin(k * 1.1 - t * 9)
+            splat(out, g, spot(head - k * .055), .115 * (1 - f) ** .6 + .03,
+                  c, wave * (1 - f * .55))
+        splat(out, g, spot(head + .03), .06, mix(pal[0], WHITE, .5), 1)
+        if random.random() < dt * 40:
+            for i in _near(g, spot(head - length * .055), .13)[:40]:
+                if random.random() < .16:
+                    trail[i] = (cyc(pal, .9 + h * .37), random.random() * .3)
+    return out
+
+
+def fx_planets(g, t, p, pal, s, dt):
+    """Des planètes tournent sur des orbites inclinées, devant et derrière."""
+    n = max(1, min(8, p["count"]))
+    rad = .085 + .05 * p["zoom"]
+    tau = math.tau
+    out = [BLACK] * g.n
+    orbits = []
+    for i in range(n):
+        y = .1 + .72 * i / max(1, n - 1) if n > 1 else .4
+        orbits.append((y, .13 * (1 - y) * (1 if i % 2 else -1), i * 1.7,
+                       (1.5 - .09 * i) * (1 if i % 2 else -1) * (.8 + .5 * y)))
+    for j, (a, y) in enumerate(zip(g.angle, g.y)):
+        for i, (h, tilt, ph, w) in enumerate(orbits):
+            if abs(y - h) < .2:
+                d = abs(y - h - tilt * math.sin(a * tau + ph))
+                if d < .028:      # l'orbite : un fil de lumière
+                    out[j] = add(out[j], dim(pal[i % len(pal)],
+                                             .3 * (1 - d / .028)))
+    for i, (h, tilt, ph, w) in enumerate(orbits):
+        c = pal[i % len(pal)]
+        for k in range(9):
+            a = t * w - k * .11 * (1 if w > 0 else -1) + i * 2.4
+            splat(out, g, on_tree(a, h + tilt * math.sin(a + ph)),
+                  rad * (1 - h * .35) * (1 if k == 0 else .72 - k * .05), c,
+                  1.5 if k == 0 else .6 * (1 - k / 9))
+    return out
+
+
+def fx_portal(g, t, p, pal, s, dt):
+    """Un grand anneau penché balaie le sapin et le change de couleur."""
+    v = t * .24
+    k = int(v)
+    f = _clamp((v - k) * 1.04)
+    f = .6 * f + .4 * _ease(f)
+    up = k % 2 == 0
+    h = -.16 + 1.32 * f if up else 1.16 - 1.32 * f
+    tilt, turn = .42, t * 1.1
+    ct, st = math.cos(turn) * tilt, math.sin(turn) * tilt
+    old, new = pal[k % len(pal)], pal[(k + 1) % len(pal)]
+    if len(pal) == 1:
+        new = old
+    w = .05 + .03 * p["zoom"]
+    out = []
+    for i, (x, y, z) in enumerate(points(g)):
+        d = y - h - ((x - .5) * ct + (z - .5) * st)
+        side = _clamp((-d if up else d) / EDGE + .5)
+        glow = .5 + .3 * math.sin(y * 13 + math.atan2(z - .5, x - .5) * 2
+                                  - t * 2.2)
+        c = dim(mix(old, new, side), glow)
+        e = 1 - abs(d) / w
+        if e > 0:
+            hot = mix(new, WHITE, .35 * e)
+            c = mix(c, hot, _clamp(e * 1.8))
+        elif abs(d) < w * 2.4 and noise(i, t * 5) > .82:
+            c = new                # étincelles autour de l'anneau
+        out.append(c)
+    return out
+
+
+def fx_phoenix(g, t, p, pal, s, dt):
+    """Un oiseau de feu monte en tournant, éclate en haut puis renaît."""
+    v = t * .15
+    f = v - int(v)
+    fire, gold = pal[0], pal[1 % len(pal)]
+    last = pal[-1]
+    out = [BLACK] * g.n
+    embers = _embers(g, s, dt, out, 1.8)
+    if f < .7:
+        rise = f / .7
+        def at(q):
+            q = max(0, q)
+            return t * 1.9 - (rise - q) * 9, .07 + .8 * _ease(q)
+        size = .9 + .35 * p["zoom"]
+        flap = .75 + .25 * math.sin(t * 7)
+        for k in range(12, -1, -1):        # la traîne de feu
+            a, y = at(rise - k * .022)
+            splat(out, g, on_tree(a, y - k * .006), .1 - k * .004,
+                  mix(gold, fire, min(1, k / 7)), .95 * (1 - k / 14))
+        a, y = at(rise)
+        for side in (-1, 1):
+            for k in range(1, 8):          # une aile de chaque côté
+                q = k / 7
+                splat(out, g, on_tree(a + side * q * 1.25 * size * flap,
+                                      min(.97, y + .17 * q * flap - .12 * q * q)),
+                      .095 * (1 - q * .55) * size, mix(gold, last, q),
+                      1.15 - .5 * q)
+        splat(out, g, on_tree(a, y + .03), .07, mix(gold, WHITE, .4), 1.1)
+        if random.random() < dt * 30:
+            for i in _near(g, on_tree(*at(rise - .25)), .14)[:50]:
+                if random.random() < .12:
+                    embers[i] = (random.choice((fire, last)), random.random() * .3)
+    else:
+        q = (f - .7) / .3
+        front = 1.15 * _ease(min(1, q * 1.5))
+        for i, y in enumerate(g.y):
+            d = front - (1 - y)
+            if d <= 0:
+                continue
+            ring = math.exp(-d * 9)
+            tw = noise(i, t * 3.5)
+            glow = max(0, 1 - q * 1.05) * (.35 + .9 * max(0, tw - .35))
+            out[i] = add(out[i], dim(mix(gold, fire, min(1, d * 1.6)),
+                                     max(ring, glow)))
+    return out
+
+
+def _coil(a, y, turns, t0=0.0):
+    """Sur une hélice qui monte : hauteur de passage du fil devant la LED."""
+    v = y * turns - a
+    return (math.ceil(v) + a) / turns
+
+
+def fx_wand(g, t, p, pal, s, dt):
+    """Une baguette tourne autour du sapin et l'habille de lumière."""
+    turns = max(2, p["count"])
+    v = t * .1
+    k = int(v)
+    f = v - k
+    gold = pal[-1]
+    dress = pal[:-1] or pal
+    base = k % len(dress)
+    tip = 1.08 * min(1, f / .62)
+    gone = _clamp((f - .84) / .16)
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        h = _coil(a, y, turns)
+        since = tip - min(h, 1.03)
+        if since <= 0:
+            out.append(BLACK)
+            continue
+        tw = noise(i, t * 1.3)
+        c = dim(cyc(dress, (y * .9 + base / max(1, len(dress))) % 1), .5 + .5 * tw)
+        fresh = math.exp(-since * 30)
+        c = mix(c, gold, fresh)
+        if noise(i + 500, t * 3) > .9:
+            c = mix(c, gold, .85)          # poussière d'or
+        if gone:                           # la lumière s'envole par le haut
+            c = dim(c, _clamp((1 - gone * 1.5 - y * .5 + noise(i, 9) * .5) * 4))
+        out.append(c)
+    if f < .62:
+        rad = .07 + .03 * p["zoom"]
+        for j in range(7):
+            u = max(0, tip - j * .012)
+            splat(out, g, on_tree(u * turns * math.tau, min(.99, u)),
+                  rad * (1 - j * .1), mix(gold, WHITE, .5 if j < 2 else 0),
+                  1.4 * (1 - j / 8))
+    return out
+
+
+def fx_topstar(g, t, p, pal, s, dt):
+    """L'étoile du sommet brille et la lumière coule en filets dans les branches."""
+    n = max(2, p["count"] * 2)
+    star = pal[0]
+    flow = pal[1:] or pal
+    w = .035 + .03 * p["zoom"]
+    beat = .8 + .2 * math.sin(t * 2.2)
+    rim = _radius(g)
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        d = 1 - y
+        c = BLACK
+        bend = .055 * math.sin(d * 8 + t * .5)
+        u = (a + bend - t * .02) * n
+        j = round(u)
+        side = abs(u - j) / n * math.tau * max(.06, rim[i])
+        if side < w * 1.5:
+            j %= n
+            run = (d * 1.25 - t * .42 + noise(j, 3) * 2) % 1
+            k = (run ** 2.2) * _clamp((1 - run) * 12)
+            c = dim(flow[j % len(flow)],
+                    (.16 + 1.15 * k) * _clamp((1.5 - side / w) * 1.4))
+        if d < .2:
+            ray = .5 + .5 * math.cos(a * math.tau * 5 + t * 1.5)
+            c = add(c, dim(star, beat * _clamp((.2 - d) / .13)
+                           * (.65 + .35 * ray)))
+        out.append(c)
+    return out
+
+
+def fx_frost(g, t, p, pal, s, dt):
+    """Des cristaux de givre poussent de branche en branche, puis fondent."""
+    v = t * .1
+    k = int(v)
+    f = v - k
+    if s.get("cycle") != k or s.get("n") != g.n:
+        s["cycle"], s["n"] = k, g.n
+        pts = points(g)
+        seeds = []
+        for _ in range(max(2, p["count"] * 2)):
+            i = random.randrange(g.n)
+            seeds.append((pts[i], g.angle[i], random.random() * 6.28,
+                          random.random() * .22))
+        when = []
+        for i, q in enumerate(pts):
+            best = 9.0
+            for c, a0, rot, late in seeds:
+                d = math.dist(q, c)
+                if d + late >= best:
+                    continue
+                th = math.atan2(q[1] - c[1],
+                                _wrap(g.angle[i] - a0) * math.tau
+                                * max(.08, math.hypot(c[0] - .5, c[2] - .5)))
+                star = abs(math.sin(3 * (th + rot)))     # six branches
+                best = min(best, late + d * (.6 + 1.7 * star))
+            when.append(best)
+        top = sorted(when)[int(g.n * .97)] or 1
+        s["when"] = [w / top for w in when]
+    grow = _ease(f / .58) * 1.08
+    melt = _clamp((f - .78) / .22) * 1.25
+    out = []
+    ice = pal[:-1] or pal
+    for i, (w, y) in enumerate(zip(s["when"], g.y)):
+        since = grow - w
+        if since <= 0:
+            out.append(BLACK)
+            continue
+        c = dim(cyc(ice, w * .8 + k * .3), .55 + .3 * noise(i, t * .9))
+        c = mix(c, pal[-1], math.exp(-since * 26))
+        if noise(i + 300, t * 3.2) > .9:
+            c = pal[-1]
+        if melt:
+            c = dim(c, _clamp((1 - melt * 1.05 + (1 - y) * .25 - .02) * 5
+                              if y > 1 - melt else 1))
+        out.append(c)
+    return out
+
+
+def fx_ballet(g, t, p, pal, s, dt):
+    """Des fées dansent autour du sapin ; quand elles se croisent, ça étincelle."""
+    n = max(2, min(8, p["count"]))
+    out = [BLACK] * g.n
+    dust = _embers(g, s, dt, out, 1.1)
+
+    def spot(i, u):
+        way = 1 if i % 2 else -1
+        y = .43 + .34 * math.sin(u * (.55 + .07 * i) + i * 1.9)
+        return on_tree(way * u * (1.25 + .1 * i) + i * 2.2, max(.04, y))
+    heads = [spot(i, t) for i in range(n)]
+    for i in range(n):
+        c = pal[i % len(pal)]
+        for k in range(8):
+            splat(out, g, spot(i, t - k * .05), .1 - k * .008, c,
+                  1.2 * (1 - k / 9))
+        splat(out, g, heads[i], .045, mix(c, WHITE, .5), 1)
+        if random.random() < dt * 30:
+            for j in _near(g, spot(i, t - .5), .11)[:30]:
+                if random.random() < .15:
+                    dust[j] = (c, random.random() * .3)
+    bursts = s.setdefault("bursts", [])
+    wait = s.setdefault("wait", {})
+    for i in range(n):
+        for j in range(i):
+            wait[i, j] = wait.get((i, j), 0) - dt
+            if wait[i, j] <= 0 and math.dist(heads[i], heads[j]) < .15:
+                wait[i, j] = 1.5
+                mid = tuple((a + b) / 2 for a, b in zip(heads[i], heads[j]))
+                bursts.append([mid, 0.0, pal[i % len(pal)], pal[j % len(pal)]])
+    reach = .3 + .12 * p["zoom"]
+    for b in bursts:
+        b[1] += dt * 1.1
+        r = reach * _ease(b[1] * .6 + .1) * 1.5
+        for i in _near(g, b[0], r + .04):
+            d = math.dist(points(g)[i], b[0])
+            k = max(1 - abs(d - r) / .06,
+                    .8 * (noise(i, b[1] * 7) - .45) * (d < r))
+            if k > 0:
+                out[i] = add(out[i], dim(b[2] if i % 2 else b[3],
+                                         k * (1 - b[1]) * 1.5))
+    s["bursts"] = [b for b in bursts if b[1] < 1][-6:]
+    return out
+
+
+def fx_ribbon(g, t, p, pal, s, dt):
+    """Des rubans s'enroulent l'un après l'autre jusqu'à couvrir le sapin."""
+    m = max(2, min(5, len(pal)))
+    turns = max(1.5, p["count"] * .75)
+    f = (t * .085) % 1
+    out = []
+    w = edge(turns * m * 1.0, 1) or .001
+    tips = []
+    for j in range(m):
+        begin = .52 * j / m
+        tips.append((1.12 * _ease((f - begin) / (.52 / m * 1.6)),
+                     1.12 * _ease((f - .86 - .06 * j / m) / .09)))
+    for a, y in zip(g.angle, g.y):
+        v = (y * turns - a) % 1 * m
+        shine = max(0, math.cos((y * turns - a) * math.tau / turns
+                                + y * 5 - t * 2.6)) ** 6
+
+        def color(i):
+            j = i % m
+            lo, hi = tips[j][1], tips[j][0]
+            on = _clamp((hi - y) / .03) * _clamp((y - lo) / .03 + 1
+                                                 if lo <= 0 else (y - lo) / .03)
+            if not on:
+                return BLACK
+            c = dim(pal[j % len(pal)], .68 + .32 * shine)
+            head = max(math.exp(-abs(hi - y) * 28), 0)
+            if hi < 1.1 and head > .05:
+                c = mix(c, WHITE, head * .55)      # le bout du ruban brille
+            return dim(c, on)
+        out.append(band(v, 1, w, color))
+    return out
+
+
+def fx_web(g, t, p, pal, s, dt):
+    """Des fils de lumière tissent une toile autour du sapin, brin par brin."""
+    n = max(2, p["count"])
+    f = (t * .08) % 1
+    w = .03 + .025 * p["zoom"]
+    rim = _radius(g)
+    one, two, three = pal[0], pal[1 % len(pal)], pal[2 % len(pal)]
+    fade = 1 - _ease((f - .88) / .12)
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        c = BLACK
+        r = max(.06, rim[i])
+        for way, col, begin in ((1, one, 0.0), (-1, two, .26)):
+            u = (a * way - y * 1.1 + t * .015) * n
+            j = round(u)
+            d = abs(u - j) / n * math.tau * r
+            if d < w:
+                tip = 1.1 * _ease((f - begin - .1 * (j % n) / n) / .2)
+                h = y if way > 0 else 1 - y
+                if h < tip:
+                    k = _clamp((1 - d / w) * 1.7)
+                    flash = math.exp(-(tip - h) * 18) if tip < 1.09 else 0
+                    pulse = .62 + .38 * math.sin(y * 14 * way - t * 4)
+                    c = add(c, dim(mix(col, WHITE, flash * .25),
+                                   k * max(flash, pulse)
+                                   * _clamp((1.06 - y) * 6)))
+        ring = y * (n + 1)
+        j = round(ring)
+        born = .52 + .16 * j / (n + 1)
+        if f > born:
+            d = abs(ring - j) / (n + 1)
+            sweep = _clamp((f - born) / .05)
+            if d < w * .8 and a < sweep:
+                c = add(c, dim(three, _clamp((1 - d / (w * .8)) * 1.6)
+                               * (.6 + .4 * math.sin(t * 3 + j * 1.3))))
+        out.append(dim(c, fade) if fade < 1 else c)
+    return out
+
+
+def fx_castle(g, t, p, pal, s, dt):
+    """Des blocs de lumière tombent et bâtissent une tour autour du sapin."""
+    rows = max(4, p["count"] + 3)
+    cols = 6
+    total = rows * cols
+    v = t * .065
+    k = int(v)
+    f = v - k
+    built = f / .68 * (total + 6)
+    boom = _clamp((f - .86) / .14)
+    out = []
+    order, ys, pts = by_height(g)
+    out = [BLACK] * g.n
+    fall = 5.0                                 # blocs en l'air en même temps
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        row = min(rows - 1, int(y * rows))
+        q = (a + (row % 2) * .5 / cols) * cols
+        col = int(q) % cols
+        idx = row * cols + (col if row % 2 == 0 else cols - 1 - col)
+        c = pal[(row + col + k) % len(pal)]
+        age = built - idx - fall
+        if age > 0:
+            gx, gy = abs(q % 1 - .5) * 2, abs(y * rows - row - .5) * 2
+            joint = 1 - .55 * _clamp((max(gx, gy) - .72) / .2)
+            wave = .78 + .22 * math.sin(row * .9 + col - t * 3)
+            c = dim(mix(c, WHITE, .6 * math.exp(-age * .9)), joint * wave)
+            if boom:                           # tout s'envole en éclats
+                hit = noise(idx + 40, 2) * .7
+                b = (boom - hit) / .3
+                c = (mix(c, WHITE, .6 * _clamp(b * 4)) if b < .25 else
+                     dim(c, _clamp(1.33 - b * 1.33) * (.4 + .6 * noise(i, t * 9))))
+            out[i] = c
+            continue
+        # un bloc est-il en train de descendre devant cette LED ?
+        for r in range(max(0, int((built - fall) / cols) - 1),
+                       min(rows, int(built / cols) + 1)):
+            cc = int((a + (r % 2) * .5 / cols) * cols) % cols
+            j = r * cols + (cc if r % 2 == 0 else cols - 1 - cc)
+            u = (built - j) / fall
+            if 0 < u < 1:
+                low = (r + .5) / rows
+                here = 1.12 - (1.12 - low) * u * u
+                d = abs(y - here) * rows
+                if d < .55:
+                    out[i] = dim(pal[(r + cc + k) % len(pal)],
+                                 _clamp((.55 - d) * 6))
+                elif 0 < y - here < .16:       # petite traînée
+                    out[i] = dim(pal[(r + cc + k) % len(pal)],
+                                 .35 * (1 - (y - here) / .16))
+    return out
+
+
+def fx_carousel(g, t, p, pal, s, dt):
+    """Un manège se monte autour du sapin, puis se met à tourner."""
+    n = max(3, min(8, p["count"] + 1))
+    f = (t * .06) % 1
+    spin = s.get("spin", 0.0) + dt * p["speed"] * .11 * _ease((f - .3) / .25)
+    s["spin"] = spin % 1000
+    rim = _radius(g)
+    fade = 1 - _ease((f - .93) / .07)
+    roof, gold = pal[0], pal[1 % len(pal)]
+    floor_ = _ease(f / .1)
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        c = BLACK
+        b = (a - spin) % 1
+        if y < .1:
+            if b < floor_:                     # le plancher se déroule
+                lamp = int(b * n * 4) % 2 == int(t * 3) % 2
+                c = gold if lamp else dim(gold, .35)
+        elif y < .66:
+            u = b * n
+            j = round(u)
+            d = abs(u - j) / n * math.tau * max(.06, rim[i])
+            top = .1 + .56 * _ease((f - .1 - .16 * (j % n) / n) / .07)
+            if d < .04 and y < top:            # les poteaux montent un par un
+                turn = .5 + .5 * math.sin(y * 45 - t * 5)
+                c = dim(mix(gold, WHITE, .15 * turn), _clamp((1 - d / .04) * 1.8)
+                        * (.5 + .5 * turn))
+        else:
+            u = b * n * 2
+            w = edge(n * 2, 1) or .001
+            close = 1.02 - .4 * _ease((f - .34) / .14)
+            if y > close:                      # le toit rayé descend du sommet
+                c = band(u, 1, w, lambda q: roof if q % 2 else gold)
+            if y < .7 and y > close:
+                c = WHITE if (int(b * n * 6) + int(t * 4)) % 3 == 0 else gold
+        out.append(c)
+    show = _ease((f - .42) / .1)
+    if show:
+        size = .075 + .03 * p["zoom"]
+        for j in range(n):                     # les chevaux montent et descendent
+            a = (spin + (j + .5) / n) * math.tau
+            y = .36 + .11 * math.sin(t * 2.4 + j * math.tau * .37)
+            col = pal[(2 + j) % len(pal)]
+            for da, dy, k in ((0, 0, 1), (.16, .045, .75), (-.15, .0, .75)):
+                splat(out, g, on_tree(a + da, y + dy), size * k, col, 1.5 * show)
+    return [dim(c, fade) for c in out] if fade < 1 else out
+
+
+MAGIC3D = "Magie 3D"
+effect("Dragon de lumière", fx_dragon, "🐉", MAGIC3D,
+       {"count": "Nombre de dragons", "taille": "Longueur du dragon"},
+       "#ff2000 #ffa000 #ff0090 #8000ff", count=1)
+effect("Planètes", fx_planets, "🌍", MAGIC3D,
+       {"count": "Nombre de planètes", "taille": "Taille des planètes"},
+       "#ff6000 #00c0ff #ff00a0 #00ff70 #ffc000", count=5)
+effect("Portail magique", fx_portal, "🌀", MAGIC3D,
+       {"taille": "Épaisseur de l'anneau"}, "#7000ff #00d0ff #ff0080 #00ff80")
+effect("Phénix", fx_phoenix, "🦅", MAGIC3D,
+       {"taille": "Envergure"}, "#ff1800 #ffa800 #ff0060")
+effect("Baguette magique", fx_wand, "🪄", MAGIC3D,
+       {"count": "Nombre de tours", "taille": "Taille du point lumineux"},
+       "#ff0090 #7000ff #0080ff #ffc030", count=5)
+effect("Étoile du sommet", fx_topstar, "⭐", MAGIC3D,
+       {"count": "Nombre de filets", "taille": "Épaisseur du filet"},
+       "#ffc030 #00c0ff #ff0090 #00ff80", count=4)
+effect("Givre magique", fx_frost, "❄️", MAGIC3D,
+       {"count": "Nombre de cristaux"}, "#0040ff #00c0ff #7000ff #c0f4ff")
+effect("Ballet de fées", fx_ballet, "🧚‍♀️", MAGIC3D,
+       {"count": "Nombre de fées", "taille": "Taille des gerbes"},
+       "#ff0090 #00e0ff #ffb000 #00ff80", count=4)
+effect("Ruban enchanté", fx_ribbon, "🎀", MAGIC3D,
+       {"count": "Nombre de tours"}, "#ff0030 #00c040 #ffb000", count=4)
+effect("Toile de lumière", fx_web, "🕸️", MAGIC3D,
+       {"count": "Nombre de brins", "taille": "Épaisseur des brins"},
+       "#00c0ff #ff0090 #ffb000", count=5)
+effect("Tour de lumière", fx_castle, "🏰", MAGIC3D,
+       {"count": "Nombre d'étages"}, "#ff0060 #00a0ff #ffb000 #00e070", count=5)
+effect("Manège enchanté", fx_carousel, "🎠", MAGIC3D,
+       {"count": "Nombre de chevaux", "taille": "Taille des chevaux"},
+       "#ff0040 #ffb000 #00c0ff #ff00c0 #00ff70", count=5)
+
+
+def _tangent(g):
+    """Rayon de chaque LED, utilisé pour mesurer les distances autour du sapin."""
+    if "tan" not in g._cache:
+        g._cache["tan"] = [math.tau * max(.07, r) for r in _radius(g)]
+    return g._cache["tan"]
+
+
+def fx_train(g, t, p, pal, s, dt):
+    """Un petit train monte en spirale autour du sapin sur son rail."""
+    turns = max(2, min(6, p["count"]))
+    cars = 3 + int(2.2 * p["zoom"])
+    tau = math.tau
+    out = [BLACK] * g.n
+    puffs = _embers(g, s, dt, out, 1.3)
+    rail = pal[1 % len(pal)]
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        d = abs(_wrap(y * turns - a)) / turns
+        if d < .022:
+            tie = .5 + .5 * math.cos(a * tau * 12)
+            out[i] = add(out[i], dim(rail, (1 - d / .022) * (.2 + .22 * tie)))
+    lap = 1 + (cars + 2) * .42 / tau / turns
+    head = (t * .085 % 1) * lap
+
+    def spot(back):
+        u = head - back * .42 / tau / turns
+        return u, on_tree(u * turns * tau, min(.97, max(.03, u)))
+    for k in range(cars, -1, -1):
+        u, pos = spot(k)
+        if not 0 <= u <= 1:
+            continue
+        size = .13 * (1 - .42 * u)
+        if k == 0:
+            splat(out, g, pos, size * 1.15, pal[0], 1.8)
+            splat(out, g, on_tree(u * turns * tau + .3, min(.98, u + .01)),
+                  .05, mix(rail, WHITE, .4), 1.6)          # le phare
+            if random.random() < dt * 14:
+                for i in _near(g, on_tree(u * turns * tau - .1, min(1, u + .09)),
+                               .08)[:14]:
+                    if random.random() < .5:
+                        puffs[i] = (dim(WHITE, .55), .2 + random.random() * .3)
+        else:
+            c = pal[2 + (k - 1) % max(1, len(pal) - 2)] if len(pal) > 2 else pal[-1]
+            splat(out, g, pos, size, c, 1.6)
+    return out
+
+
+def fx_swarm(g, t, p, pal, s, dt):
+    """Des étincelles arrivent de partout, forment le sapin puis s'envolent."""
+    v = t * .09
+    k = int(v)
+    f = v - k
+    if s.get("cycle") != k or s.get("n") != g.n:
+        s["cycle"], s["n"] = k, g.n
+        seed = random.random() * 50
+        s["at"] = [(.55 * noise(int(a * 9) + 40, y * 6 + seed)
+                    + .45 * random.random()) * .92 + .04
+                   for a, y in zip(g.angle, g.y)]
+        s["go"] = [random.random() for _ in range(g.n)]
+    fill = f / .6
+    fly = _clamp((f - .84) / .16)
+    out = []
+    for i, (at, y, a) in enumerate(zip(s["at"], g.y, g.angle)):
+        since = fill - at
+        c = cyc(pal, (y * .8 + .25 * math.sin(a * math.tau) + k * .3) % 1)
+        if since < 0:
+            out.append(BLACK)
+            continue
+        new = math.exp(-since * 16)
+        c = dim(mix(c, WHITE, .5 * new),
+                min(1, .55 + .45 * new + .3 * noise(i, t * 1.6)))
+        if fly:
+            gone = fly * 1.5 - s["go"][i] * .45 - (1 - y) * .15
+            if gone > .12:
+                c = BLACK
+            elif gone > 0:
+                c = mix(c, pal[0], .7)
+        out.append(c)
+    # les étincelles en vol, qui tournent vers leur place
+    if fill < 1.02:
+        for q in range(6 + 5 * p["count"]):
+            u = t * .9 + q * .377
+            j = int(u)
+            u -= j
+            i = int(noise(q + 7, j) * g.n) % g.n
+            far = (1 - u) ** 1.5
+            pos = on_tree(g.angle[i] * math.tau + far * 2.6 * (1 if q % 2 else -1),
+                          max(.02, min(.98, g.y[i] + far * .45 * (1 if q % 3 else -1))))
+            splat(out, g, pos, .05 + .015 * p["zoom"], pal[q % len(pal)], 1.7)
+    elif fly:
+        for q in range(8 + 5 * p["count"]):
+            h = noise(q, k + 3) + fly * (.5 + noise(q + 60, k))
+            if h < 1:
+                splat(out, g, on_tree(q * 2.4 + fly * 5, h), .06,
+                      pal[q % len(pal)], 1.7 * (1 - fly * .5))
+    return out
+
+
+def fx_jelly(g, t, p, pal, s, dt):
+    """Des méduses lumineuses montent en pulsant, avec leurs filaments."""
+    n = max(1, min(6, p["count"]))
+    size = .16 + .07 * p["zoom"]
+    tan = _tangent(g)
+    out = [BLACK] * g.n
+    order, ys, pts = by_height(g)
+    for j in range(n):
+        beat = t * 2.6 + j * 1.9
+        push = .5 + .5 * math.sin(beat)
+        rise = (t * .085 + j * .618) % 1
+        y0 = -.12 + rise * 1.4 + .012 * math.sin(beat - 1)
+        a0 = j * .382 + .06 * math.sin(t * .5 + j)
+        wide = size * (.82 + .26 * push)
+        tall = size * (1.0 - .22 * push)
+        c = pal[j % len(pal)]
+        c2 = pal[(j + 1) % len(pal)]
+        for q in range(bisect.bisect_left(ys, y0 - size * 2.6),
+                       bisect.bisect_right(ys, y0 + tall)):
+            i = order[q]
+            u = _wrap(g.angle[i] - a0) * tan[i]
+            v = g.y[i] - y0
+            if v >= 0:
+                r = math.hypot(u / wide, v / tall)
+                if r < 1:                       # la cloche, plus vive au bord
+                    k = _clamp((1 - r) * 5) * (.6 + .5 * r * r)
+                    out[i] = add(out[i], dim(mix(c, c2, .5 * (1 - r)), k))
+            elif abs(u) < wide:                 # les filaments qui ondulent
+                deep = -v / (size * 2.6)
+                w = u + .3 * size * deep * math.sin(v * 26 + beat * 1.3)
+                step = wide * .5
+                d = abs(w - round(w / step) * step)
+                k = _clamp(1.8 * (1 - d / .03)) * (1 - deep * deep)
+                if k > 0:
+                    out[i] = add(out[i], dim(c2, k * (.6 + .4 * math.sin(
+                        v * 40 + t * 6))))
+    return out
+
+
+effect("Train de Noël", fx_train, "🚂", MAGIC3D,
+       {"count": "Nombre de tours", "taille": "Longueur du train"},
+       "#ff0010 #ffb000 #00c040 #0070ff #ff0090", count=3)
+effect("Essaim d'étoiles", fx_swarm, "✨", MAGIC3D,
+       {"count": "Quantité d'étoiles", "taille": "Taille des étoiles"},
+       "#ffb000 #ff0080 #7000ff #00b0ff", count=4)
+
+
+def _dust(out, i, t, color, rare=.94, k=1.0):
+    """Une petite étoile de temps en temps sur une LED éteinte."""
+    v = noise(i + 31, t)
+    if v > rare:
+        out[i] = add(out[i], dim(color, (v - rare) / (1 - rare) * 1.6 * k))
+
+
+def fx_cyclone(g, t, p, pal, s, dt):
+    """Un entonnoir de vent tourbillonne et se promène dans le sapin."""
+    arms = max(1, min(5, p["count"]))
+    wide = .72 + .3 * p["zoom"]
+    n = len(pal)
+    out = []
+    for i, (x, y, z) in enumerate(points(g)):
+        room = .5 * (1 - y) + .05
+        lean = room * .42
+        cx = .5 + lean * math.sin(t * .7 + y * 2.4)
+        cz = .5 + lean * math.cos(t * .55 + y * 2.0)
+        dx, dz = x - cx, z - cz
+        r = math.hypot(dx, dz) / room
+        wall = wide * (.62 + .75 * y)
+        a = math.atan2(dz, dx) / math.tau
+        v = (a * arms + y * 3.2 + r * .5 - t * 1.05)
+        j = math.floor(v)
+        f = v - j
+        k = _clamp((wall - r) / .22 + .5) * _clamp(1.25 - 1.15 * f)
+        c = dim(pal[j % n], k)
+        if r > wall:                        # débris emportés autour
+            q = (a * 7 + y * 11 - t * 1.6) % 1
+            if noise(int(y * 26) * 7 + int((a + .5) * 7), 3) > .4 and q > .6:
+                c = add(c, dim(pal[(i + 1) % n], (q - .6) * 2.6))
+        out.append(c)
+    return out
+
+
+def fx_nebula(g, t, p, pal, s, dt):
+    """Des nuages de couleur dérivent en profondeur dans le sapin."""
+    zoom = 6.2 / max(.4, .5 + .5 * p["zoom"])
+    n = len(pal)
+    sin = math.sin
+    out = []
+    for i, (x, y, z) in enumerate(points(g)):
+        x1 = x * zoom + .9 * sin(z * zoom * .8 + t * .35)
+        y1 = y * zoom * .9 - t * .3 + .7 * sin(x * zoom + t * .23)
+        z1 = z * zoom + .8 * sin(y * zoom * .7 - t * .29)
+        a = sin(x1 + .7 * sin(z1 * 1.2)) * sin(y1 + 1.3) + .5 * sin(z1 * 1.7 + y1 * .8 + t * .4)
+        hue = .5 + .32 * sin(z1 * .55 + t * .17) + .3 * sin(y1 * .5 - x1 * .3)
+        k = _clamp(.6 + .8 * a)
+        out.append(dim(cyc(pal, hue), k ** 1.3))
+        _dust(out, i, t * 1.4, pal[(i * 5) % n] if i % 3 else WHITE, .95, 1.1)
+    return out
+
+
+def fx_scan(g, t, p, pal, s, dt):
+    """Un plan de lumière traverse le sapin et change sa couleur derrière lui."""
+    v = t * .17
+    k = int(v)
+    f = min(1, (v - k) / .9) * 1.16 - .08
+    n = len(pal)
+    ways = ((0, 1, 0), (1, 0, 0), (0, -1, 0), (.7, .7, 0), (0, 0, 1), (-.7, .7, 0),
+            (-1, 0, 0), (0, .7, -.7))
+    ax, ay, az = ways[k % len(ways)]
+    lo = min(0, ax) + min(0, ay) + min(0, az)
+    size = abs(ax) + abs(ay) + abs(az)
+    ray, new, old = pal[0], pal[(k % max(1, n - 1)) + 1 if n > 1 else 0], \
+        pal[((k - 1) % max(1, n - 1)) + 1 if n > 1 else 0]
+    if s.get("k") is None:
+        s["k"] = k
+    width = .035 + .02 * p["zoom"]
+    out = []
+    for i, (x, y, z) in enumerate(points(g)):
+        u = (x * ax + y * ay + z * az - lo) / size
+        d = f - u
+        grid = max(abs(math.sin(x * 22)), abs(math.sin(y * 24)), abs(math.sin(z * 22)))
+        mesh = _clamp((grid - .93) * 14)
+        if d > 0:
+            fresh = math.exp(-d * 6)
+            c = dim(mix(new, ray, fresh * .6), .4 + .3 * mesh + .5 * fresh
+                    + .22 * math.sin(u * 40 - t * 5) * (1 - fresh))
+        else:
+            c = dim(old, .4 + .3 * mesh + .22 * math.sin(u * 40 - t * 5))
+        if abs(d) < width * 2:
+            c = mix(c, mix(ray, WHITE, .45), _clamp(1.6 * (1 - abs(d) / width / 2)))
+        out.append(c)
+    return out
+
+
+def fx_volcano(g, t, p, pal, s, dt):
+    """Le sommet explose et la lave coule entre les branches."""
+    v = t * .08
+    f = v - int(v)
+    if s.get("cycle") != int(v):
+        s["cycle"], s["seed"] = int(v), random.random() * 40
+    seed = s["seed"]
+    flows = max(3, min(8, p["count"] + 1))
+    hot, lava = pal[0], pal[1 % len(pal)]
+    cold = pal[2 % len(pal)]
+    burst = _clamp((f - .14) / .04) * _clamp((.62 - f) / .1)
+    front = _ease((f - .16) / .5) * 1.15
+    cool = _clamp((f - .66) / .28)
+    rumble = _clamp(f / .14)
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        d = 1 - y
+        u = (a + .035 * math.sin(d * 11 + seed) + .02 * math.sin(d * 23)) * flows
+        j = round(u)
+        side = abs(u - j) * 2
+        reach = front * (.72 + .4 * noise(j % flows, seed))
+        c = BLACK
+        if d < reach:
+            width = .42 + .3 * d + .1 * math.sin(d * 14 - t * 2 + j)
+            k = _clamp((width - side) * 5)
+            age = reach - d
+            run = .5 + .5 * math.sin(d * 24 - t * 5 + j * 2)
+            heat = _clamp(1.15 - age * .9 + .25 * run - cool * 1.3)
+            c = dim(mix(cold, mix(lava, hot, _clamp(heat * 1.7 - .8)), _clamp(heat * 1.8)),
+                    k * (1 - .9 * _clamp(cool * 1.4 - .4)))
+        if d < .16:
+            glow = max(rumble * (.55 + .45 * math.sin(t * 26 * rumble)) * (1 - cool),
+                       burst)
+            c = add(c, dim(mix(lava, hot, glow), glow * _clamp((.16 - d) / .08)))
+        out.append(c)
+    rocks = s.setdefault("rocks", [])
+    if burst > .3 and random.random() < dt * 16:
+        rocks.append([random.random() * math.tau, .97, random.uniform(.0, .22),
+                      random.uniform(-.8, .8), random.random()])
+    keep = []
+    for q in rocks:
+        q[2] -= dt * .75 * max(.3, p["speed"])
+        q[1] += q[2] * dt * max(.3, p["speed"]) * 1.4
+        q[0] += q[3] * dt
+        if q[1] > .02:
+            splat(out, g, on_tree(q[0], min(.97, q[1])), .06 + .03 * p["zoom"],
+                  mix(lava, hot, q[4]), 1.8)
+            keep.append(q)
+    s["rocks"] = keep[-30:]
+    return out
+
+
+def fx_eclipse(g, t, p, pal, s, dt):
+    """Une lune noire traverse le sapin, entourée d'une couronne de feu."""
+    v = t * .075
+    k = int(v)
+    f = v - k
+    way = k * 2.4
+    glide = (f - .5) * 2
+    glide = math.copysign(abs(glide) ** 1.8, glide)     # ralentit au centre
+    total = math.exp(-(glide * 3.2) ** 2)
+    mx = .5 + glide * 1.05 * math.cos(way)
+    mz = .5 + glide * 1.05 * math.sin(way)
+    my = .42 + glide * .3
+    big = .3 + .08 * p["zoom"]
+    crown, sky = pal[0], pal[1:] or pal
+    out = []
+    for i, (x, y, z) in enumerate(points(g)):
+        dx, dy, dz = x - mx, (y - my) * .85, z - mz
+        d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        day = dim(cyc(sky, y * .8 + .15 * math.sin(g.angle[i] * math.tau + t * .5)),
+                  .9 - .82 * total)
+        if d < big:
+            c = BLACK
+            if d > big * .8:
+                c = dim(crown, (d / big - .8) * 3)
+        else:
+            a = math.atan2(dz, dx)
+            ray = .55 + .45 * math.sin(a * 5 + 6 * math.sin(dy * 9) + t * 1.7)
+            far = (d - big) / (.07 + .15 * total * (.5 + ray))
+            k2 = _clamp(1.25 - far) * (.45 + .55 * total)
+            c = mix(day, mix(crown, WHITE, .5 * _clamp(1 - far * 2.5) * total), k2)
+            if total > .5:
+                _k = noise(i + 7, t * .9)
+                if _k > .93:
+                    c = add(c, dim(WHITE, (_k - .93) * 9))
+        out.append(c)
+    if .5 < f < .58:                # le « diamant » quand le soleil revient
+        q = math.sin((f - .5) / .08 * math.pi)
+        splat(out, g, (mx - big * math.cos(way), my, mz - big * math.sin(way)),
+              .2 * q + .02, mix(crown, WHITE, .7), 2.2 * q)
+    return out
+
+
+def fx_angelhair(g, t, p, pal, s, dt):
+    """De longs fils d'or et d'argent ondulent comme portés par le vent."""
+    n = max(4, min(14, p["count"] * 2 + 2))
+    wide = .032 + .016 * p["zoom"]
+    tan = _tangent(g)
+    out = []
+    sin = math.sin
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        d = 1 - y
+        bend = (.06 * sin(d * 6 - t * 1.1) + .035 * sin(d * 13 - t * 1.7 + 2)) * (.3 + d)
+        u = (a + bend) * n
+        j = round(u)
+        q = j % n
+        side = abs(u - j) / n * tan[i]
+        k = _clamp(1.7 * (1 - side / (wide * (.8 + .6 * d))))
+        c = pal[q % len(pal)]
+        run = (d * 1.1 - t * .33 + noise(q, 5) * 3) % 1
+        shine = math.exp(-((run - .5) * 7) ** 2)
+        out.append(dim(mix(c, WHITE, .55 * shine), k * (.42 + .7 * shine)))
+        _dust(out, i, t * 1.8, pal[0], .965)
+    return out
+
+
+def fx_starpath(g, t, p, pal, s, dt):
+    """Un sentier d'étoiles grimpe en spirale et allume l'étoile du sommet."""
+    turns = max(2, min(6, p["count"]))
+    v = t * .088
+    f = v - int(v)
+    tip = 1.02 * min(1, f / .6)
+    lit = _clamp((f - .6) / .03)
+    fade = 1 - _ease((f - .9) / .1)
+    gold, way = pal[0], pal[1:] or pal
+    wide = .05 + .025 * p["zoom"]
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        w = _wrap(y * turns - a)
+        h = y - w / turns
+        off = abs(w) / turns
+        c = BLACK
+        if off < wide and h < tip:
+            new = math.exp(-(tip - h) * 14)
+            tw = noise(i, t * 2.6)
+            c = dim(mix(way[(i * 3) % len(way)], gold, new * .8 + .2 * (i % 2)),
+                    _clamp((1 - off / wide) * 2) * (.3 + .8 * tw * tw + .6 * new))
+        if lit:                             # l'éclat du sommet descend partout
+            wave = (f - .6) / .16
+            d = 1 - y
+            if d < wave:
+                k = noise(i + 60, t * 2) ** 3 + math.exp(-(wave - d) * 5)
+                c = add(c, dim(way[i % len(way)] if i % 2 else gold, k))
+            c = add(c, dim(mix(gold, WHITE, .35), lit * _clamp((.17 - d) / .08)
+                           * (.8 + .2 * math.sin(t * 6 + a * math.tau * 5))))
+        out.append(c)
+    if not lit:
+        for q in range(6):
+            u = tip - q * .012
+            if u > 0:
+                splat(out, g, on_tree(u * turns * math.tau, min(.98, u)),
+                      (.09 + .03 * p["zoom"]) * (1 - q * .12),
+                      mix(gold, WHITE, .4 if q < 2 else 0), 1.6 * (1 - q / 7))
+    return [dim(c, fade) for c in out] if fade < 1 else out
+
+
+def fx_twistgarland(g, t, p, pal, s, dt):
+    """Une grosse guirlande torsadée s'enroule autour du sapin, avec des boules."""
+    turns = max(2, min(5, p["count"]))
+    v = t * .07
+    f = v - int(v)
+    tip = 1.06 * _ease(f / .4)
+    fade = 1 - _ease((f - .92) / .08)
+    wide = (.05 + .022 * p["zoom"]) * min(1.25, 3.5 / turns)
+    green, gold, balls = pal[0], pal[1 % len(pal)], pal[2:] or pal
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        w = _wrap(y * turns - a)
+        off = w / turns
+        h = y - off
+        c = BLACK
+        if abs(off) < wide and h < tip:
+            along = (h * turns) * math.tau
+            twist = math.sin(along * 4.5 - t * 1.6 + off / wide * 1.7)
+            new = math.exp(-(tip - h) * 16) if tip < 1.05 else 0
+            c = mix(green, gold, _clamp(twist * 2.2 - .5))
+            c = dim(mix(c, WHITE, .4 * new), _clamp((1 - abs(off) / wide) * 2.2)
+                    * (.72 + .28 * abs(twist)))
+            if noise(i + 9, t * 2.4) > .9:
+                c = mix(c, mix(gold, WHITE, .5), .8)
+        out.append(c)
+    count = turns * 6
+    size = (.062 + .024 * p["zoom"]) * min(1.2, 3.6 / turns)
+    gap = wide + size * .62
+    for q in range(count):
+        u = (q + .5) / count * .93 + .02
+        born = _clamp((f - .3 - .3 * q / count) / .03)
+        if not born:
+            continue
+        side = gap if q % 2 else -gap       # une au-dessus, une en dessous
+        y = u + side
+        if not .02 < y < .97:
+            continue
+        chase = .72 + .28 * math.sin(t * 3.4 - q * 1.05)
+        flash = math.exp(-_clamp((f - .33 - .3 * q / count) * 6) * 5)
+        a = u * turns * math.tau
+        c = balls[q % len(balls)]
+        splat(out, g, on_tree(a, y), size * (1.15 - .35 * u) * (.5 + .5 * born),
+              mix(c, WHITE, .5 * flash), 1.9 * chase * born)
+    return [dim(c, fade) for c in out] if fade < 1 else out
+
+
+def fx_midnight(g, t, p, pal, s, dt):
+    """Les douze coups de minuit : l'or devient bleu magique."""
+    v = t * .06
+    f = v - int(v)
+    beats = f / .72 * 12
+    k = min(12, int(beats))
+    since = (beats - k) if k < 12 else 1
+    gold, blue = pal[0], pal[1:] or pal
+    end = _clamp((f - .72) / .02)
+    out = []
+    wide = .09 + .04 * p["zoom"]
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        d = 1 - y
+        turned_ = noise(i, 5) * .35 + y * .65 < (k + min(1, since * 3)) / 12
+        tw = .45 + .4 * noise(i + 5, t * 1.5)
+        c = dim(cyc(blue, y * .7 + .12 * math.sin(a * math.tau + t)) if turned_ else gold, tw)
+        if k < 12:                      # l'onde du coup, comme un carillon
+            wave = since * 1.25
+            e = abs(d - wave)
+            if e < wide:
+                c = mix(c, WHITE if turned_ else mix(gold, WHITE, .6),
+                        .95 * (1 - e / wide) * (1 - since * .5))
+            hour = (a * 12 - .5) % 12           # le cadran : une heure de plus
+            if y < .14 and int(hour) < k:
+                c = mix(c, gold, .85)
+        else:
+            u = f - .72
+            fall = u / .2 * 1.4 - d
+            sp = noise(i * 3, t * 5)
+            if fall > 0:
+                c = mix(c, mix(gold, WHITE, .5), _clamp(sp * 2.6 - 1.2)
+                        * _clamp(1.4 - u * 4.4))
+            c = mix(c, WHITE, end * math.exp(-u * 38) * .9)
+        out.append(dim(c, 1 - _ease((f - .95) / .05) * .999)
+                   if f > .95 else dim(c, min(1, f / .02 + .02)))
+    return out
+
+
+def fx_finale(g, t, p, pal, s, dt):
+    """Le bouquet final : des gerbes de plus en plus vite, puis le grand éclat."""
+    v = t * .07
+    f = v - int(v)
+    if s.get("cycle") != int(v):
+        s["cycle"], s["shells"], s["next"], s["boom"] = int(v), [], 0.0, 0
+    rate = max(.3, p["speed"])
+    out = [BLACK] * g.n
+    glow = _embers(g, s, dt * rate, out, 1.5)
+    s["next"] -= dt * rate
+    if f < .7 and s["next"] <= 0 and len(s["shells"]) < 11:
+        s["next"] = .85 - .95 * f
+        s["shells"].append([random.random() * math.tau, random.uniform(.22, .8), 0.0,
+                            random.randrange(99), random.uniform(.8, 1.2)])
+    big = .24 + .1 * p["zoom"]
+    order, ys, pts = by_height(g)
+    keep = []
+    for q in s["shells"]:
+        q[2] += dt * rate
+        a, y, age, seed, k = q
+        c, c2 = pal[seed % len(pal)], pal[(seed + 1) % len(pal)]
+        if age < .45:                       # la fusée descend du sommet
+            u = age / .45
+            for e in range(4):
+                w = max(0, u - e * .06)
+                splat(out, g, on_tree(a, .98 - (.98 - y) * w), .055, c, 1.6 - e * .35)
+        else:
+            u = (age - .45) / 1.05
+            if u >= 1:
+                continue
+            r = big * k * (1 - (1 - u) ** 2.4)
+            center = on_tree(a, y)
+            for j in range(bisect.bisect_left(ys, y - r - .06),
+                           bisect.bisect_right(ys, y + r + .06)):
+                i = order[j]
+                d = math.dist(pts[i], center)
+                e = abs(d - r)
+                if e < .06:
+                    b = (1 - e / .06) * 1.7 * (1 - u) ** .7
+                    out[i] = add(out[i], dim(mix(c, WHITE, max(0, .6 - u * 3)), b))
+                    if b > .5 and random.random() < dt * 1.5:
+                        glow[i] = (c2, 0.0)
+                elif d < r and u < .5:
+                    out[i] = add(out[i], dim(c2, .7 * (1 - u * 2)))
+        keep.append(q)
+    s["shells"] = keep
+    if f > .74:                             # le grand éclat, blanc puis or
+        u = (f - .74) / .26
+        for i, y in enumerate(g.y):
+            d = 1 - y
+            wave = u * 5 - d
+            if wave > 0:
+                c = mix((1, .62, .08), pal[i % len(pal)], _clamp(u * 2.2))
+                c = mix(c, WHITE, .9 * math.exp(-wave * 1.8))
+                k = math.exp(-wave * .7) + noise(i, t * 5) ** 2 * _clamp(1.2 - u * 1.25)
+                out[i] = add(out[i], dim(c, k * _clamp((1 - u) * 5)))
+    return out
+
+
+def fx_lavacore(g, t, p, pal, s, dt):
+    """Un cœur de lave pulse au centre du sapin et projette des braises."""
+    beat = t * 1.5
+    b = beat % 1
+    kick = math.exp(-b * 4) + .6 * math.exp(-((b - .28) % 1) * 7)
+    size = (.23 + .09 * p["zoom"]) * (1 + .22 * kick)
+    hot, mid, cold = pal[0], pal[1 % len(pal)], pal[2 % len(pal)]
+    out = []
+    sin = math.sin
+    for i, (x, y, z) in enumerate(points(g)):
+        dx, dy, dz = x - .5, (y - .34) * .75, z - .5
+        d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        crack = abs(sin(x * 13 + 1.6 * sin(y * 10 + t * .5))
+                    + sin(z * 12 - y * 12 + t * .6))
+        vein = _clamp(1.3 - crack * 2.1)            # les fissures incandescentes
+        heat = _clamp(1.25 - d / size * .85) * (.55 + .6 * kick)
+        push = _clamp(1 - abs(d - .12 - b * .62) * 9) * (1 - b * .55)
+        k = _clamp(heat * .75 + push * .8)
+        c = mix(cold, mix(mid, hot, _clamp(k * 2 - .9)), _clamp(k * 2))
+        out.append(dim(c, _clamp(k * 1.5) * (.35 + .65 * vein) + vein * .5 * (1 - k)))
+    sparks = s.setdefault("sparks", [])
+    if random.random() < dt * (6 + 4 * p["count"]) * (.4 + kick):
+        a, u = random.random() * math.tau, random.uniform(-.5, 1)
+        sparks.append([a, u, size * .8, random.random()])
+    keep = []
+    for q in sparks:
+        q[2] += dt * .5 * max(.3, p["speed"])
+        if q[2] < .75:
+            c = math.sqrt(max(0, 1 - q[1] * q[1]))
+            pos = (.5 + q[2] * c * math.cos(q[0]), .34 + q[2] * q[1] * 1.2,
+                   .5 + q[2] * c * math.sin(q[0]))
+            splat(out, g, pos, .07, mix(mid, hot, q[3]), 2 * (1 - q[2] / .8))
+            keep.append(q)
+    s["sparks"] = keep[-40:]
+    return out
+
+
+def fx_bouncerain(g, t, p, pal, s, dt):
+    """Des gouttes tombent, rebondissent sur les branches et éclaboussent."""
+    rate = max(.3, p["speed"])
+    size = .05 + .025 * p["zoom"]
+    out = [BLACK] * g.n
+    drops = s.setdefault("drops", [])
+    s["next"] = s.get("next", 0) - dt * rate
+    if s["next"] <= 0 and len(drops) < 60:
+        s["next"] = .75 / max(1, p["count"])
+        drops.append([random.random() * math.tau, 1.0, -.25, random.randrange(99), 0, 0.0,
+                      random.choice((.72, .55, .4))])
+    keep, rings = [], s.setdefault("rings", [])
+    for q in drops:
+        q[2] -= dt * rate * 1.05
+        q[1] += q[2] * dt * rate
+        q[0] += q[5] * dt * rate
+        c = pal[q[3] % len(pal)]
+        if q[4] == 0 and q[1] <= q[6]:          # elle touche une branche
+            rings.append([q[0], q[1], 0.0, q[3]])
+            floor = q[6] - random.uniform(.25, .4)
+            q[2], q[4], q[6] = -q[2] * .45, 0 if floor > .05 else 1, floor
+            for side in (-1, 1):
+                keep.append([q[0], q[1], random.uniform(.25, .4), q[3] + 1, 2,
+                             side * random.uniform(.7, 1.3), 0.0])
+        if q[1] < 0 or (q[4] == 2 and q[2] < -.42):
+            if q[4] != 2:
+                rings.append([q[0], .03, 0.0, q[3]])
+            continue
+        small = .8 if q[4] == 2 else 1.15
+        splat(out, g, on_tree(q[0], min(.97, q[1])), size * small, c, 1.8)
+        if q[4] != 2 and q[2] < 0:
+            splat(out, g, on_tree(q[0], min(.98, q[1] - q[2] * .07)), size * .8, c, 1)
+        keep.append(q)
+    s["drops"] = keep[-90:]
+    order, ys, pts = by_height(g)
+    for r in rings:                             # l'éclaboussure en couronne
+        r[2] += dt * rate * 1.7
+        rad = .03 + r[2] * .2
+        c, mid = pal[r[3] % len(pal)], on_tree(r[0], r[1])
+        for j in range(bisect.bisect_left(ys, r[1] - .05),
+                       bisect.bisect_right(ys, r[1] + .05)):
+            i = order[j]
+            e = abs(math.dist(pts[i], mid) - rad)
+            if e < .05:
+                out[i] = add(out[i], dim(mix(c, WHITE, .3), (1 - e / .05)
+                                         * 1.6 * max(0, 1 - r[2])))
+    s["rings"] = [r for r in rings if r[2] < 1][-30:]
+    return out
+
+
+effect("Cyclone", fx_cyclone, "🌪️", MAGIC3D,
+       {"count": "Nombre de bras", "taille": "Largeur du tourbillon"},
+       "#00b0ff #7000ff #00ffa0", count=3)
+effect("Nébuleuse", fx_nebula, "🌌", MAGIC3D,
+       {"taille": "Taille des nuages"}, "#ff0090 #5000ff #0060ff #00d0c0")
+effect("Scanner holographique", fx_scan, "🛸", MAGIC3D,
+       {"taille": "Épaisseur du plan"}, "#00ffff #0050ff #ff0090 #00d060 #8000ff")
+effect("Volcan", fx_volcano, "🌋", MAGIC3D,
+       {"count": "Nombre de coulées", "taille": "Taille des projections"},
+       "#ffb000 #ff3800 #a00000", count=4)
+effect("Éclipse", fx_eclipse, "🌑", MAGIC3D,
+       {"taille": "Taille de la lune"}, "#ffa000 #ff3000 #ff0080 #4000ff")
+effect("Cheveux d'ange", fx_angelhair, "👼", MAGIC3D,
+       {"count": "Nombre de fils", "taille": "Épaisseur des fils"},
+       "#ffb000 #ffffff #ff8000", count=4)
+effect("Sentier d'étoiles", fx_starpath, "🌠", MAGIC3D,
+       {"count": "Nombre de tours", "taille": "Largeur du sentier"},
+       "#ffc000 #0070ff #a000ff #00d0ff", count=4)
+effect("Guirlande torsadée", fx_twistgarland, "➰", MAGIC3D,
+       {"count": "Nombre de tours", "taille": "Largeur de la guirlande"},
+       "#00b030 #ffb000 #ff0010 #0060ff #ff0090", count=3)
+effect("Coup de minuit", fx_midnight, "🕛", MAGIC3D,
+       {"taille": "Largeur de l'onde"}, "#ffb000 #0040ff #6000ff #00b0ff")
+effect("Bouquet final", fx_finale, "🎇", MAGIC3D,
+       {"taille": "Taille des gerbes"},
+       "#ff0020 #ffb000 #0070ff #ff00a0 #00d060")
+effect("Cœur de lave", fx_lavacore, "☄️", MAGIC3D,
+       {"count": "Quantité de braises", "taille": "Taille du cœur"},
+       "#ffb000 #ff3000 #b00020", count=4)
+effect("Pluie rebondissante", fx_bouncerain, "💧", MAGIC3D,
+       {"count": "Quantité de gouttes", "taille": "Taille des gouttes"},
+       "#00a0ff #00ffc0 #7000ff #ff00a0", count=4)
+
+
+def _tone(pal, k):
+    """La k-ième couleur ; avec une seule couleur, une fois sur deux du noir."""
+    return pal[k % len(pal)] if len(pal) > 1 else (BLACK if k % 2 else pal[0])
+
+
+def _side(d):
+    """Bord net, fondu sur une LED seulement : 0 d'un côté, 1 de l'autre."""
+    return _clamp(d / .016 + .5)
+
+
+def _snap(x):
+    """Mouvement sec : part vite, dépasse un peu et se cale."""
+    if x <= 0:
+        return 0.0
+    if x >= 1:
+        return 1.0
+    u = 1 - x
+    return 1 - u * u * u * (1 - 2.2 * x)
+
+
+def fx_jaws(g, t, p, pal, s, dt):
+    """Deux mâchoires de couleur claquent, puis une autre explose partout."""
+    v = t / 3
+    k = int(v)
+    f = v - k
+    n = len(pal)
+    teeth = max(3, min(9, p["count"] + 1))
+    deep = .05 + .05 * p["zoom"]
+    mid = .4
+    ground, burst = _tone(pal, k), _tone(pal, k + 1)
+    top = _tone(pal, k + 2) if n > 2 else burst
+    low = _tone(pal, k + 3) if n > 3 else top
+    u = _clamp((f - .12) / .3)
+    shut = u * u * u
+    flash = math.exp(-(f - .42) * 22) if f >= .42 else 0
+    boom = _clamp((f - .5) / .2)
+    boom = 1 - (1 - boom) ** 2
+    out = []
+    for a, y in zip(g.angle, g.y):
+        saw = deep * (abs((a * teeth) % 1 - .5) * 4 - 1)
+        line = mid + saw
+        up = line + (1.12 - line) * (1 - shut)
+        down = line - (line + .12) * (1 - shut)
+        c = mix(ground, top, _side(y - up))
+        c = mix(c, low, _side(down - y))
+        if flash:
+            c = mix(c, WHITE, flash * _clamp(1.4 - abs(y - line) * 5))
+        if boom:
+            d = boom * .75 - abs(y - line)
+            c = mix(c, burst, _side(d))
+            if boom < 1:
+                c = mix(c, WHITE, _clamp(1 - abs(d) / .05) * .9)
+        out.append(c)
+    return out
+
+
+def fx_quarter(g, t, p, pal, s, dt):
+    """Des tranches géantes tournent d'un coup sec et s'arrêtent net."""
+    cuts = max(2, min(8, p["count"]))
+    n = len(pal)
+    while n > 1 and cuts % n == 1:          # deux voisines jamais pareilles
+        cuts += 1
+    if n == 1:
+        cuts += cuts % 2
+    v = t / 1.15
+    k = int(v)
+    f = v - k
+    go = _snap(f / .42)
+    lap, step = divmod(k, 8)                # quatre coups à droite, quatre à gauche
+    pos = step + go if step < 4 else 8 - step - go
+    twist = .12 * (p["zoom"] - 1) if p["zoom"] > 1 else 0
+    turn = pos / cuts
+    hit = math.exp(-(f - .42) * 16) if f >= .42 else 0
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        u = ((a - turn + twist * y) % 1) * cuts
+        j = int(u)
+        e = min(u - j, j + 1 - u) / cuts * tan
+        near = j + 1 if u - j > .5 else j - 1
+        c = mix(_tone(pal, near % cuts), _tone(pal, j), .5 + .5 * _clamp(e / .012))
+        if hit:
+            c = mix(c, WHITE, hit * _clamp(1.15 - e / .06))
+        out.append(c)
+    return out
+
+
+HALF_WAYS = ((1, 0, 0), (0, 0, 1), (-1, 0, 0), (0, 1, 0), (0, 0, -1), (0, -1, 0))
+
+
+def fx_halves(g, t, p, pal, s, dt):
+    """Le sapin coupé en deux blocs de couleur qui s'échangent."""
+    v = t / 1.6
+    k = int(v)
+    f = v - k
+    b = _snap(f / .45) * math.pi / 2
+    n1, n2 = HALF_WAYS[k % 6], HALF_WAYS[(k + 1) % 6]
+    ca, sa = math.cos(b), math.sin(b)
+    nx, ny, nz = (ca * q + sa * w for q, w in zip(n1, n2))
+    one, two = _tone(pal, 2 * ((k + 1) // 2)), _tone(pal, 2 * (k // 2) + 1)
+    if f < .45:                             # la couleur change quand ça se cale
+        one, two = _tone(pal, 2 * (k // 2)), _tone(pal, 2 * ((k - 1) // 2) + 1)
+    hit = math.exp(-(f - .45) * 13) if f >= .45 else 0
+    seam = .03 + .03 * p["zoom"]
+    out = []
+    for x, y, z in points(g):
+        d = (x - .5) * nx + (y - .34) * ny + (z - .5) * nz
+        c = mix(two, one, _side(d))
+        if hit:
+            c = mix(c, WHITE, hit * _clamp(1.3 - abs(d) / (seam * 2)))
+        out.append(c)
+    return out
+
+
+def fx_chevrons(g, t, p, pal, s, dt):
+    """De gros chevrons collés montent par à-coups, puis repartent à l'envers."""
+    rows = max(1, min(6, p["count"] - 1))
+    sides = 3
+    high = .5 + .35 * p["zoom"]
+    v = t / .95
+    k = int(v)
+    go = _snap((v - k) / .55)
+    lap, step = divmod(k, 12)
+    pos = step + go if step < 6 else 12 - step - go
+    n = len(pal)
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        h = abs((a * sides) % 1 - .5) * 2
+        u = y * rows + h * high - pos + 24
+        j = math.floor(u)
+        e = min(u - j, j + 1 - u) / rows
+        near = j + 1 if u - j > .5 else j - 1
+        out.append(mix(_tone(pal, near + 12 * n), _tone(pal, j + 12 * n),
+                       .5 + .5 * _clamp(e / .012)))
+    return out
+
+
+def fx_starspin(g, t, p, pal, s, dt):
+    """Une grosse étoile tourne autour du tronc et s'élargit à chaque coup."""
+    arms = max(3, min(9, p["count"] + 1))
+    v = t / 2.4
+    k = int(v)
+    f = v - k
+    under, star = _tone(pal, k), _tone(pal, k + 1)
+    slam = _clamp((f - .6) / .13) ** 2
+    wide = (.3 + .2 * p["zoom"]) * _snap(f / .14)
+    way = 1 if k % 2 else -1
+    turn = way * (f * .32)
+    hit = math.exp(-(f - .73) * 18) if f >= .73 else 0
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        u = abs(((a - turn + way * .1 * y) * arms) % 1 - .5) * 2
+        size = wide * (1.25 - .75 * y)              # des branches pointues
+        size += (1.12 - size) * slam
+        e = (size - u) / arms / 2 * tan
+        c = mix(under, star, _side(e) if slam < 1 else 1)
+        if 0 < slam < 1 or f < .1:
+            c = mix(c, WHITE, .85 * _clamp(1 - abs(e) / .035))
+        if hit:
+            c = mix(c, WHITE, .8 * hit)
+        out.append(c)
+    return out
+
+
+effect("Mâchoires", fx_jaws, "🦈", MAGIC3D,
+       {"count": "Nombre de dents", "taille": "Taille des dents"},
+       "#ff0020 #0050ff #ffb000 #00c040", count=4)
+effect("Quart de tour", fx_quarter, "🔄", MAGIC3D,
+       {"count": "Nombre de tranches", "taille": "Torsion"},
+       "#ff0010 #ffb000 #0050ff #00c040", count=4)
+effect("Moitié-moitié", fx_halves, "🌓", MAGIC3D,
+       {"taille": "Largeur de l'éclat"}, "#ff0020 #0050ff #ffb000 #00c040 #c000ff")
+effect("Flèches géantes", fx_chevrons, "⏫", MAGIC3D,
+       {"count": "Nombre d'étages", "taille": "Hauteur des pointes"},
+       "#ff0020 #ffb000 #0050ff", count=4)
+effect("Étoile tournante", fx_starspin, "⭐", MAGIC3D,
+       {"count": "Nombre de branches", "taille": "Largeur des branches"},
+       "#ffb000 #ff0020 #0050ff #c000ff", count=4)
+
+
+def _ranks(g):
+    """Rang de chaque LED de bas en haut (0 à 1), le centre un peu avant le bord :
+    un tas de sable qui monte régulièrement, même si le bas a plus de LED."""
+    if "ranks" not in g._cache:
+        rim = _radius(g)
+        order = sorted(range(g.n), key=lambda i: g.y[i] + .28 * rim[i])
+        rank = [0.0] * g.n
+        for q, i in enumerate(order):
+            rank[i] = (q + .5) / g.n
+        g._cache["ranks"] = rank
+    return g._cache["ranks"]
+
+
+def fx_hourglass(g, t, p, pal, s, dt):
+    """Des grains tombent, remplissent le sapin, puis il se retourne."""
+    v = t / 15
+    k = int(v)
+    f = v - k
+    level = _clamp((f - .02) / .72)
+    flip = _clamp((f - .82) / .16)
+    grain = 5 + 3 * p["count"]
+    fine = .05 + .03 * p["zoom"]
+    out = []
+    lay = 6
+    if flip:                            # le sapin bascule, le sable se déverse
+        b = _ease(flip) * math.pi
+        way = k * 2.1
+        nx, ny, nz = math.sin(b) * math.cos(way), math.cos(b), math.sin(b) * math.sin(way)
+        edge = .62 - 1.3 * _ease(flip)
+    for i, (a, y, q) in enumerate(zip(g.angle, g.y, _ranks(g))):
+        sand = pal[int(q * lay) % len(pal)]
+        sand = dim(sand, .72 + .28 * noise(i, 3))
+        c = BLACK
+        if flip:
+            x, y1, z = points(g)[i]
+            d = edge - ((x - .5) * nx + (y1 - .4) * ny + (z - .5) * nz)
+            if d > 0:
+                c = mix(sand, WHITE, .8 * _clamp(1 - d / .06))
+            elif noise(i, t * 9) > .8 and d > -.35:
+                c = sand                                # les derniers grains
+        elif q < level:
+            c = mix(sand, WHITE, .75 * _clamp(1 - (level - q) / .035))
+            if noise(i + 3, t * 3) > .95:
+                c = mix(c, WHITE, .6)
+        elif level < 1:                                 # la pluie de grains
+            col = int(a * 46)
+            w = y * 4.5 + t * (2 + .8 * noise(col, 1)) + noise(col, 2) * 9
+            u = w % 1
+            size = fine * 4.5
+            if u < size and noise(col, int(w)) < grain / 26:
+                c = pal[col % len(pal)]
+                c = mix(c, WHITE, .5 * (1 - u / size))
+        out.append(c)
+    return out
+
+
+def _gone(c, k):
+    """Éclat blanc bref : k de 1 (blanc) à 0."""
+    return mix(c, WHITE, k) if k > 0 else c
+
+
+def fx_meeting(g, t, p, pal, s, dt):
+    """Deux spirales partent du pied et du sommet, se croisent et explosent."""
+    arms = max(1, min(4, p["count"] - 2))
+    v = t / 6.5
+    k = int(v)
+    f = v - k
+    go = _clamp(f / .7)
+    go = go * go * (1.6 - .6 * go)
+    mid = .4
+    wrap = (1 + 1.2 * p["zoom"]) / arms
+    boom = _clamp((f - .72) / .14)
+    boom = 1 - (1 - boom) ** 2
+    ground, last = _tone(pal, k), _tone(pal, k + 1)
+    up, down = _tone(pal, k + 2), _tone(pal, k + 3)
+    if len(pal) < 4:
+        up = down = _tone(pal, k + 2) if len(pal) == 3 else last
+    out = []
+    for a, y in zip(g.angle, g.y):
+        c = ground
+        low = y < mid
+        d = (mid - y) / mid if low else (y - mid) / (1 - mid)   # 0 au milieu
+        way = 1 if low else -1
+        u = (a * way * arms + d * arms * wrap + t * .35 * arms) % 1
+        reach = 1 - d                                   # le front avance en tournant
+        front = go * 1.8 - .8 * u
+        e = front - reach
+        if e > 0:
+            c = up if low else down
+        if go < 1 and abs(e) < .05:
+            c = mix(c, WHITE, .9 * (1 - abs(e) / .05))
+        if boom:
+            q = boom * .8 - abs(y - mid)
+            c = mix(c, last, _side(q))
+            if boom < 1:
+                c = mix(c, WHITE, .95 * _clamp(1 - abs(q) / .07))
+        out.append(c)
+    return out
+
+
+def fx_vault(g, t, p, pal, s, dt):
+    """Des anneaux tournent comme un coffre-fort et s'alignent un par un."""
+    rings = max(3, min(8, p["count"] + 1))
+    cuts = 4
+    n = len(pal)
+    if n > 1 and cuts % n == 1:
+        cuts = 5 if n == 3 else 6
+    v = t / 9
+    k = int(v)
+    f = v - k
+    slack = .78 / rings
+    end = math.exp(-(f - .84) * 26) if f >= .84 else 0
+    turns = []
+    for j in range(rings):
+        lock = (j + 1) * slack                          # verrouillé à cet instant
+        way = 1 if j % 2 else -1
+        left = max(0, lock - f)
+        speed = 2.2 + .35 * j + .5 * p["zoom"]
+        turns.append((way * left * speed * (1 + left), f - lock))
+    slide = t * .05
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        h = min(.9999, max(0, y)) * rings
+        j = int(h)
+        turn, since = turns[j]
+        u = ((a - turn - slide) % 1) * cuts
+        q = int(u)
+        e = min(u - q, q + 1 - u) / cuts * tan
+        c = _tone(pal, q % cuts + k)
+        c = dim(c, .5 + .5 * _clamp(e / .012))
+        if since < 0:
+            gap = min(h - j, j + 1 - h) / rings         # le joint entre deux anneaux
+            c = dim(c, .3 + .7 * _clamp(gap / .012))
+        elif since < .09:
+            c = _gone(c, .95 * (1 - since / .09))
+        out.append(_gone(c, .9 * end))
+    return out
+
+
+def fx_cathedral(g, t, p, pal, s, dt):
+    """Des piliers montent en tournant, les voûtes se ferment, les vitraux brillent."""
+    pillars = max(4, min(10, p["count"] + 2))
+    v = t / 13
+    k = int(v)
+    f = v - k
+    stone, glass = pal[0], pal[1:] or pal
+    fade = 1 - _ease((f - .94) / .06)
+    wide = .032 + .014 * p["zoom"]
+    turn = t * .035
+    floors = (.3, .58, .84)
+    out = []
+    for i, (a, y, tan) in enumerate(zip(g.angle, g.y, _tangent(g))):
+        u = ((a - turn) % 1) * pillars
+        j = int(u + .5)
+        off = abs(u - j)
+        side = off / pillars * tan
+        q = j % pillars
+        lift = _clamp((f - .3 * q / pillars) / .16) * 1.05
+        c = BLACK
+        if y < lift and side < wide:
+            c = mix(stone, WHITE, .85 * _clamp(1 - (lift - y) / .12) if lift < 1.05 else 0)
+        cell = int(u)
+        base = 0.0
+        for r, top in enumerate(floors):
+            born = _clamp((f - .44 - .05 * r - .03 * cell / pillars) / .06)
+            w = abs(u - cell - .5) * 2                  # l'arc entre deux piliers
+            arch = top - .11 * w * w * (1.2 - y)
+            if base <= y < top:
+                if born and abs(y - arch) < wide * .8 and w < born * 1.02:
+                    c = mix(stone, WHITE, .3)
+                elif y < arch:
+                    lit = f - .62 - .22 * ((cell / pillars + r) / len(floors))
+                    if lit > 0 and side >= wide:        # le vitrail s'allume
+                        tone = glass[(cell + r * 2 + k) % len(glass)]
+                        if (y - base) / (top - base) > .55 and len(glass) > 1:
+                            tone = glass[(cell + r * 2 + k + 1) % len(glass)]
+                        c = mix(dim(tone, .78 + .22 * math.sin(t * 2 + cell * 2 + r)),
+                                WHITE, .95 * math.exp(-lit * 45))
+            base = top
+        if y > .86 and f > .56:                         # la flèche
+            c = mix(stone, WHITE, .4 + .3 * math.sin(t * 5))
+        out.append(dim(c, fade) if fade < 1 else c)
+    return out
+
+
+def fx_braid(g, t, p, pal, s, dt):
+    """De larges rubans descendent en tournant dans les deux sens et se tressent."""
+    m = max(2, min(6, p["count"]))
+    v = t / 9
+    k = int(v)
+    f = v - k
+    way = 1 if k % 2 == 0 else -1
+    one = _clamp(f / .42) * 1.12
+    two = _clamp((f - .36) / .42) * 1.12
+    slope = .75 + .35 * p["zoom"]
+    n = len(pal)
+    spin = t * .06
+    out = []
+    for a, y in zip(g.angle, g.y):
+        d = 1 - y
+        b = way * a - spin
+        r = (b + d * slope) * m
+        l = (b - d * slope) * m
+        jr, jl = math.floor(r), math.floor(l)
+        fr, fl = r - jr, l - jl
+        c = _tone(pal, k + jl % m + jr % m) if n > 2 else _tone(pal, k)
+        right = _tone(pal, k + 1 + 2 * (jr % m))
+        left = _tone(pal, k + 2 + 2 * (jl % m))
+        over = (jr + jl) % 2 == 0                       # dessus, dessous
+        if one > d - .1 * fr:
+            c = right
+            c = _gone(c, .9 * _clamp(1 - (one - d + .1 * fr) / .07) if one < 1.1 else 0)
+            c = dim(c, .35 + .65 * _clamp(min(fr, 1 - fr) * 12))
+        if two > d - .1 * fl and (not over or fl < .12 or two < .02):
+            c = left
+            c = dim(c, .35 + .65 * _clamp(min(fl, 1 - fl) * 12))
+        if 0 < two < 1.1 and 0 < two - d + .1 * fl < .07:
+            c = mix(left, WHITE, .85)
+        out.append(c)
+    return out
+
+
+def fx_whirlrise(g, t, p, pal, s, dt):
+    """Un tourbillon penché monte en tournant et noie le sapin de couleur."""
+    waves = max(1, min(4, p["count"] - 2))
+    v = t / 5
+    k = int(v)
+    f = v - k
+    tilt = (.16 + .1 * p["zoom"]) * math.sin(min(1, f) * math.pi) ** .5
+    level = -.2 + 1.36 * _clamp(f / .97)
+    spin = t * .75
+    out = []
+    old, new = _tone(pal, k), _tone(pal, k + 1)
+    for a, y in zip(g.angle, g.y):
+        b = (a - spin) * math.tau
+        top = level + tilt * math.sin(b) + tilt * .3 * math.sin(b * (waves + 1) + t * 2)
+        e = top - y
+        c = mix(old, new, _side(e))
+        if e > 0:                                       # les filets du tourbillon
+            u = ((a - spin * .8 + y * 1.6) * 3) % 1
+            if u < .2:
+                c = mix(c, WHITE, .5 * (1 - u / .2) * _clamp(1 - e * 1.6))
+        if abs(e) < .05:
+            c = mix(c, WHITE, .95 * (1 - abs(e) / .05))
+        out.append(c)
+    return out
+
+
+def fx_crowns(g, t, p, pal, s, dt):
+    """Des couronnes descendent en tournant et s'empilent sur tout le sapin."""
+    m = max(3, min(9, p["count"] + 1))
+    cuts = 6
+    n = len(pal)
+    v = t / (1.15 * m + 2.6)
+    k = int(v)
+    f = (v - k) * (1.15 * m + 2.6)                      # en secondes
+    now = int(f / 1.15)
+    lap = f / 1.15 - now
+    drop = _clamp(lap / .8)
+    drop *= drop
+    tall = 1 / m
+    end = f - 1.15 * m
+    fly = None
+    if now < m:
+        low = now * tall
+        y0 = 1 + (low - 1) * drop
+        fly = (y0, y0 + tall, lap * (2.2 - lap))
+    out = []
+    hit = math.exp(-(lap - .8) * 16) if lap > .8 and now < m else 0
+    fast = max(0, end - .5)
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        j = min(m - 1, int(max(0, y) * m))
+        c = BLACK
+
+        def ring(q, turn):
+            u = ((a + turn * (1 if q % 2 else -1)) % 1) * cuts
+            w = int(u)
+            d = min(u - w, w + 1 - u) / cuts * tan
+            col = _tone(pal, q + k + (w % 2 if n > 1 else 0))
+            return dim(col, .5 + .5 * _clamp(d / .012))
+        if j < now or now >= m:
+            c = ring(j, t * .09 + fast * fast * .28)
+            if hit and j == now:
+                c = _gone(c, hit)
+        elif fly and fly[0] <= y < fly[1]:
+            c = ring(now, fly[2])
+            if hit:
+                c = _gone(c, .9 * hit)
+        elif fly and fly[1] <= y < fly[1] + .1 and drop < 1:
+            c = dim(_tone(pal, now + k), .7 * (1 - (y - fly[1]) / .1))
+        if end > 2.1:                                   # tout s'envole d'un coup
+            u = (end - 2.1) / .5 * 1.2
+            c = _gone(c, .9 * _clamp(1 - abs(u - y) / .1)) if y > u - .05 else BLACK
+        out.append(c)
+    return out
+
+
+def fx_bigtwist(g, t, p, pal, s, dt):
+    """Le sapin est essoré : les bandes se tordent, se resserrent, puis lâchent."""
+    cuts = max(2, min(8, p["count"]))
+    n = len(pal)
+    while n > 1 and cuts % n == 1:
+        cuts += 1
+    if n == 1:
+        cuts += cuts % 2
+    v = t / 6.5
+    k = int(v)
+    f = v - k
+    way = 1 if k % 2 == 0 else -1
+    most = (1.1 + .7 * p["zoom"]) * 4 / (cuts + 1)
+    if f < .7:
+        turn = _ease(f / .7) * most
+    else:                                               # ça lâche, et ça vibre
+        u = (f - .7) / .3
+        turn = most * math.exp(-u * 6) * math.cos(u * 17)
+    hit = math.exp(-(f - .7) * 24) if f >= .7 else 0
+    spin = t * .1
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        u = ((a - spin + way * turn * (y - .1)) % 1) * cuts
+        j = int(u)
+        e = min(u - j, j + 1 - u) / cuts * tan / math.hypot(1, turn * tan)
+        near = (j + 1 if u - j > .5 else j - 1) % cuts
+        c = mix(_tone(pal, near), _tone(pal, j), .5 + .5 * _clamp(e / .012))
+        out.append(_gone(c, .5 * hit))
+    return out
+
+
+effect("Sablier lumineux", fx_hourglass, "⏳", MAGIC3D,
+       {"count": "Quantité de grains", "taille": "Taille des grains"},
+       "#ffb000 #ff4000 #ff0060 #8000ff", count=5)
+effect("Rencontre des spirales", fx_meeting, "💥", MAGIC3D,
+       {"count": "Nombre de bras", "taille": "Enroulement"},
+       "#0050ff #ff0020 #ffb000 #00c040", count=4)
+effect("Coffre-fort", fx_vault, "🔐", MAGIC3D,
+       {"count": "Nombre d'anneaux", "taille": "Vitesse des anneaux"},
+       "#ffb000 #ff0020 #0050ff #00c040", count=5)
+effect("Cathédrale de lumière", fx_cathedral, "⛪", MAGIC3D,
+       {"count": "Nombre de piliers", "taille": "Épaisseur des piliers"},
+       "#ffb000 #ff0030 #0050ff #00c040 #a000ff", count=4)
+effect("Tressage géant", fx_braid, "🥨", MAGIC3D,
+       {"count": "Nombre de rubans", "taille": "Inclinaison"},
+       "#ff0020 #ffb000 #0050ff #00c040", count=3)
+effect("Tourbillon montant", fx_whirlrise, "🌀", MAGIC3D,
+       {"count": "Nombre de vagues", "taille": "Inclinaison"},
+       "#0050ff #00ffc0 #8000ff #ff0080", count=4)
+effect("Couronnes tournantes", fx_crowns, "👑", MAGIC3D,
+       {"count": "Nombre de couronnes"},
+       "#ff0020 #ffb000 #0050ff #c000ff", count=5)
+effect("Torsion géante", fx_bigtwist, "🍬", MAGIC3D,
+       {"count": "Nombre de bandes", "taille": "Force de la torsion"},
+       "#ff0020 #ffb000 #00c040 #0050ff", count=4)
+
+
+FLAMES = ((1, 1, .75), (1, .7, .05), (1, .25, 0))
+
+
+def _flame(k):
+    """Couleur de flamme : 0 blanc brûlant, 1 orange foncé."""
+    k = _clamp(k) * 1.999
+    i = int(k)
+    return mix(FLAMES[i], FLAMES[i + 1], k - i)
+
+
+def fx_rocket(g, t, p, pal, s, dt):
+    """Une fusée chauffe au pied, tremble, puis décolle et repeint le sapin."""
+    v = t / 6
+    k = int(v)
+    f = v - k
+    ground, new = _tone(pal, k), _tone(pal, k + 1)
+    size = .1 + .07 * p["zoom"]
+    if f < .38:                                 # elle chauffe et tremble
+        u = f / .38
+        base = size * u * 1.3 + .035 * u * math.sin(t * 34)
+        nose = base
+    else:
+        u = _clamp((f - .38) / .3)
+        nose = size * 1.3 + 1.75 * u * u
+    tail = .2 + .5 * _clamp((f - .38) / .3)
+    boom = math.exp(-(f - .66) * 22) if f >= .66 else 0
+    out = []
+    for a, y, r in zip(g.angle, g.y, _radius(g)):
+        tip = nose - .1 * r * r + .025 * math.sin(a * math.tau * 5 + t * 20)
+        d = tip - y
+        c = ground
+        if f >= .38 and d > 0:
+            c = new
+        if 0 <= d < tail:
+            q = d / tail
+            lick = .5 + .5 * math.sin(a * math.tau * 4 + y * 30 + t * 25)
+            c = mix(_flame(q * 1.15), c, _clamp((q - .55 - .25 * lick) * 3)) \
+                if f >= .38 else _flame(q * 1.4 + .15 * lick)
+        out.append(_gone(c, .85 * boom))
+    return out
+
+
+def fx_pendulum(g, t, p, pal, s, dt):
+    """Une énorme masse se balance de plus en plus fort, puis fait le tour."""
+    v = t / 9
+    k = int(v)
+    f = v - k
+    way = k * .13 * math.tau
+    ground, mass = _tone(pal, k), _tone(pal, k + 1)
+    if f < .62:
+        swing = f / .62
+        b = (.25 + 1.5 * swing ** 1.5) * math.sin(swing * 3 * math.tau)
+    else:                                       # le tour complet
+        b = _ease((f - .62) / .2) * math.tau
+    edge = .75 - _ease(f / .08) * (.68 + .08 * p["zoom"])
+    grow = _ease((f - .82) / .12)
+    edge -= grow * 1.2
+    nx, ny, nz = math.sin(b) * math.cos(way), -math.cos(b), math.sin(b) * math.sin(way)
+    out = []
+    for x, y, z in points(g):
+        d = (x - .5) * nx + (y - .38) * ny + (z - .5) * nz - edge
+        c = mix(ground, mass, _side(d))
+        if abs(d) < .045 and f < .95:
+            c = mix(c, WHITE, .85 * (1 - abs(d) / .045))
+        out.append(c)
+    return out
+
+
+def fx_spring(g, t, p, pal, s, dt):
+    """De gros étages s'écrasent vers le bas, puis se détendent d'un coup."""
+    m = max(2, min(6, p["count"] - 1))
+    v = t / 4
+    k = int(v)
+    f = v - k
+    low = max(.18, .42 - .1 * p["zoom"])
+    if f < .4:
+        tall = 1 - (1 - low) * _ease(f / .4)
+    elif f < .54:
+        tall = low + .02 * math.sin(t * 40)
+    else:
+        u = (f - .54) / .46
+        tall = 1 - (1 - low) * math.exp(-u * 7) * math.cos(u * 15)
+    shift = k if f < .54 else k + 1
+    hit = math.exp(-(f - .54) * 26) if f >= .54 else 0
+    out = []
+    for y in g.y:
+        h = y / tall * m
+        j = min(m, int(max(0, h)))
+        c = mix(_tone(pal, max(0, j - 1) + shift), _tone(pal, j + shift),
+                _side((h - j) * tall / m) if j else 1)
+        out.append(_gone(c, .7 * hit))
+    return out
+
+
+def fx_race(g, t, p, pal, s, dt):
+    """Deux gros blocs se poursuivent ; le gagnant prend tout le sapin."""
+    v = t / 9
+    k = int(v)
+    f = v - k
+    n = len(pal)
+    ground, one = _tone(pal, k), _tone(pal, k + 1)
+    two = _tone(pal, k + 2) if n > 2 else WHITE
+    way = 1 if k % 2 == 0 else -1
+    u = _clamp(f / .76)
+    run = 4.5 * u ** 1.9
+    gap = .5 - .17 * math.sin(u * 9) * (1 - u)
+    wide = (.17 + .05 * p["zoom"]) * _ease(f / .06)
+    win = _ease((f - .76) / .14)
+    lean = .16
+    out = []
+    for a, y in zip(g.angle, g.y):
+        b = way * a + lean * y
+        c = ground
+        for q, (pos, col) in enumerate(((run - gap, two), (run, one))):
+            half = wide / 1.4 if not q else wide / 1.4 + win * .6
+            if win and not q:
+                half *= 1 - win
+            d = _wrap(b - pos)
+            e = half - abs(d)
+            c = mix(c, col, _clamp(e / .012 + .5))
+            if 0 < half - d < .03 + .03 * u and half < .5 and e > -.01:
+                c = mix(c, WHITE, .9)               # le nez du bloc
+        out.append(c)
+    return out
+
+
+def fx_tide(g, t, p, pal, s, dt):
+    """Une marée monte, penchée, puis redescend et laisse une autre couleur."""
+    v = t / 8
+    k = int(v)
+    f = v - k
+    old, sea, new = _tone(pal, 2 * k), _tone(pal, 2 * k + 1), _tone(pal, 2 * k + 2)
+    level = -.2 + 1.45 * math.sin(f * math.pi) ** 1.1
+    land = old if f < .5 else new
+    tilt = .07 + .07 * p["zoom"]
+    foam = .05 + .03 * p["zoom"]
+    out = []
+    for a, y in zip(g.angle, g.y):
+        b = a * math.tau
+        top = level + tilt * math.sin(b + t * .7) + .03 * math.sin(b * 3 - t * 1.7)
+        d = top - y
+        c = mix(land, dim(sea, .8 + .2 * math.sin(y * 9 + t * 1.5 + 2 * math.sin(b))),
+                _side(d))
+        if -.015 < d < foam:
+            c = mix(c, WHITE, .95 * _clamp(1.2 - d / foam))
+        out.append(c)
+    return out
+
+
+def fx_avalanche(g, t, p, pal, s, dt):
+    """Une masse dévale du sommet, s'écrase au pied et soulève un nuage."""
+    v = t / 5
+    k = int(v)
+    f = v - k
+    old, new = _tone(pal, k), _tone(pal, k + 1)
+    u = _clamp((f - .1) / .42)
+    front = 1.1 - 1.3 * u * u * (1.5 - .5 * u)
+    lump = .05 + .05 * p["zoom"]
+    after = f - .5
+    cloud = .75 * math.sin(_clamp(after / .4) * math.pi) ** .8 if after > 0 else 0
+    out = []
+    for i, (a, y) in enumerate(zip(g.angle, g.y)):
+        b = a * math.tau
+        edge = front + lump * (math.sin(b * 3 + k * 2) + .6 * math.sin(b * 5 - t * 4 + k))
+        d = y - edge
+        c = mix(old, new, _side(d))
+        if u < 1 and -.02 < d < .16:                # le front de poudre
+            c = mix(c, WHITE, .95 * _clamp(1.3 - d / .12))
+        if cloud:
+            top = cloud * (.62 + .2 * math.sin(b * 2 + k) + .15 * math.sin(b * 5 + t * 3))
+            c = mix(c, WHITE, .9 * _clamp((top - y) * 6) * _clamp(1.5 - after * 3.4))
+        out.append(c)
+    return out
+
+
+def fx_brush(g, t, p, pal, s, dt):
+    """Un pinceau géant repeint le sapin à grands coups, dans tous les sens."""
+    v = t / 1.5
+    k = int(v)
+    f = v - k
+    wide = .13 + .07 * p["zoom"]
+    strokes = []
+    for i in range(k, max(-1, k - 11), -1):
+        b = i * 2.4
+        rise = (.35, -.5, .1, .6, -.25)[i % 5]
+        ca, sa = math.cos(b), math.sin(b)
+        q = math.hypot(1, rise)
+        along = (ca / q, rise / q, sa / q)              # sens du coup de pinceau
+        up = (-ca * rise / q, 1 / q, -sa * rise / q)
+        off = (.08, -.24, .3, -.1, -.36, .2, .48)[i % 7]
+        head = 9 if i < k else -.8 + 1.7 * _ease(f / .72)
+        strokes.append((along, up, off, head, _tone(pal, i), i))
+    ground = _tone(pal, max(-1, k - 11) + 3)
+    out = []
+    for x, y, z in points(g):
+        x, y, z = x - .5, y - .4, z - .5
+        c = ground
+        for (ax, ay, az), (bx, by, bz), off, head, col, i in strokes:
+            d = x * bx + y * by + z * bz - off
+            if abs(d) > wide:
+                continue
+            m = head - (x * ax + y * ay + z * az) \
+                - .05 * math.sin(d * 60 + i) - .03 * math.sin(d * 131)
+            if m < 0:
+                continue
+            c = mix(col, WHITE, .8 * _clamp(1 - m / .1)) if m < .1 else col
+            c = dim(c, .62 + .38 * _clamp((wide - abs(d)) / .02))
+            break
+        out.append(c)
+    return out
+
+
+effect("Fusée", fx_rocket, "🚀", MAGIC3D,
+       {"taille": "Taille de la flamme"}, "#0040ff #ff0060 #00c060 #8000ff")
+effect("Pendule géant", fx_pendulum, "🕰️", MAGIC3D,
+       {"taille": "Taille de la masse"}, "#0050ff #ffb000 #ff0020 #00c040")
+effect("Ressort", fx_spring, "🪀", MAGIC3D,
+       {"count": "Nombre d'étages", "taille": "Force de l'écrasement"},
+       "#ff0020 #ffb000 #0050ff #00c040", count=4)
+effect("Course-poursuite", fx_race, "🏁", MAGIC3D,
+       {"taille": "Longueur des blocs"}, "#0040ff #ff0020 #ffb000 #00c040")
+effect("Marée", fx_tide, "🌊", MAGIC3D,
+       {"taille": "Force de la houle"}, "#ff0060 #0050ff #ffb000 #00c0ff #8000ff")
+effect("Avalanche", fx_avalanche, "🏔️", MAGIC3D,
+       {"taille": "Taille des vagues"}, "#0050ff #00c0ff #8000ff #ff0060")
+effect("Coups de pinceau", fx_brush, "🖌️", MAGIC3D,
+       {"taille": "Largeur du pinceau"}, "#ff0060 #ffb000 #0060ff #00c040 #8000ff")
+
+
+GOLD, SKIN = (1, .62, 0), (1, .42, .12)
+
+
+def _facing(a, turn, faces=2):
+    """Écart d'angle avec la face la plus proche (devant et derrière)."""
+    return ((a - turn + .5 / faces) % (1 / faces)) - .5 / faces
+
+
+def _santa(d, y, wide, pal):
+    """Le Père Noël : d est l'écart avec le milieu du visage."""
+    e = abs(d)
+    if y > .93 or .73 < y < .8 or y < .07:
+        return WHITE
+    if y > .8:
+        return pal[0]
+    if .64 < y < .73 and e < .13:
+        return SKIN
+    if y > .4 and e < .16 * _clamp((y - .38) / .2):
+        return WHITE
+    if abs(y - .27) < wide:
+        if e < .1:
+            return GOLD if e > .05 or abs(y - .27) > wide * .5 else pal[0]
+        return (.03, .02, .05)
+    return WHITE if e < .035 else pal[0]
+
+
+def _elf(d, y, wide, pal, a):
+    """Le lutin, avec son col et sa veste en pointes."""
+    e, coat, trim = abs(d), pal[1 % len(pal)], pal[0]
+    zig = abs((a * 8) % 1 - .5) * 2
+    if y > .93:
+        return GOLD
+    if .73 < y < .79:
+        return trim
+    if y > .79:
+        return coat
+    if .63 < y < .73 and e < .13:
+        return SKIN
+    if .63 > y > .47 + .09 * zig:
+        return GOLD if y > .53 + .09 * zig else trim
+    if abs(y - .27) < wide:
+        return GOLD if e < .09 else trim
+    return trim if y < .06 + .09 * zig else coat
+
+
+def _snowman(d, y, wide, pal):
+    """Le bonhomme de neige : chapeau, nez carotte, écharpe et boutons."""
+    e, hat, scarf = abs(d), pal[2 % len(pal)], pal[0]
+    if y > .84 or .74 < y < .77:
+        return hat
+    if y > .77:
+        return scarf
+    if e < .05 + (y - .66) * .4 and abs(y - .67) < .035:
+        return (1, .3, 0)
+    if abs(y - .55) < wide or (.05 < d < .15 and .3 < y < .55):
+        return scarf
+    for h in (.14, .34):
+        if math.hypot(d + .03, y - h) < .055:
+            return hat
+    return (.8, .9, 1)
+
+
+def fx_costume(g, t, p, pal, s, dt):
+    """Le sapin se déguise : Père Noël, lutin, bonhomme de neige."""
+    v = t / 8
+    k = int(v)
+    f = v - k
+    wide = .025 + .025 * p["zoom"]
+    turn = .25 + .05 * math.sin(t * .8)
+    sweep = _ease(f / .16) * 1.25
+
+    def worn(j, a, y, tan):
+        d = _facing(a, turn) * tan
+        return (_santa(d, y, wide, pal) if j % 3 == 0 else
+                _elf(d, y, wide, pal, a) if j % 3 == 1 else
+                _snowman(d, y, wide, pal))
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        d = sweep - (a + y * .25) if f < .16 else 1
+        c = worn(k if d > 0 else k + 2, a, y, tan)
+        if abs(d) < .05:                        # un tour sur lui-même, il est changé
+            c = mix(c, GOLD, 1 - abs(d) / .05)
+        out.append(c)
+    return out
+
+
+def fx_sweater(g, t, p, pal, s, dt):
+    """Un gros pull de Noël se tricote autour du sapin, rang par rang."""
+    n = max(4, min(9, p["count"]))
+    high = .15 + .05 * p["zoom"]
+    v = t / 11
+    k = int(v)
+    f = v - k
+    front = _clamp(f / .5) * 1.12
+    turn = t * .03
+
+    def knit(q, a, y):
+        j = int(y / high)
+        u = y / high - j
+        zig = abs(((a - turn) * n) % 1 - .5) * 2
+        base, deco = _tone(pal, j + q), _tone(pal, j + q + 1)
+        if (j + q) % 2:                         # de gros losanges
+            return deco if abs(u - .5) * 1.9 + zig < .85 else base
+        edge = u - .2 - .5 * zig                # un gros zigzag blanc
+        return WHITE if abs(edge) < .13 else deco if edge > 0 else base
+    out = []
+    for a, y in zip(g.angle, g.y):
+        d = front - y - .06 * a
+        c = knit(k if d > 0 else k - 1 if k else 0, a, y)
+        if f < .5 and 0 < d < .035:
+            c = WHITE
+        out.append(c)
+    return out
+
+
+def fx_gyroscope(g, t, p, pal, s, dt):
+    """Un gyroscope : trois anneaux énormes basculent chacun dans son sens."""
+    wide = .06 + .035 * p["zoom"]
+    sin, cos = math.sin, math.cos
+    u = t * .62
+    rings = (((sin(u), cos(u), 0), _tone(pal, 1)),
+             ((0, cos(u * 1.31 + 2), sin(u * 1.31 + 2)), _tone(pal, 2)),
+             ((cos(u * .83), sin(u * .83) * .5, sin(u * .83) * .866), _tone(pal, 3)))
+    ground, out = pal[0], []
+    for x, y, z in points(g):
+        x, y, z = x - .5, y - .38, z - .5
+        c = ground
+        for (nx, ny, nz), col in rings:
+            e = wide - abs(x * nx + y * ny + z * nz)
+            if e > 0:
+                c = WHITE if e < .016 else col
+        out.append(c)
+    return out
+
+
+def fx_hypno(g, t, p, pal, s, dt):
+    """Une grande sucette tourne face à nous et nous hypnotise."""
+    n = len(pal)
+    arms = n if n > 2 else 2 * n if n > 1 else 4
+    curl = (3.2 + 1.6 * math.sin(t * .35)) / max(.5, .4 + .6 * p["zoom"])
+    out = []
+    for x, y, z in points(g):
+        dx, dy = x - .5, y - .4
+        r = math.hypot(dx, dy)
+        u = math.atan2(dy, dx) / math.tau * arms + r * curl * 1.6 - t * .7
+        j = math.floor(u)
+        q = min(u - j, j + 1 - u) * math.tau * max(r, .05) / arms
+        near = j + 1 if u - j > .5 else j - 1
+        out.append(mix(_tone(pal, near % arms), _tone(pal, j % arms),
+                       .5 + .5 * _clamp(q / .014)))
+    return out
+
+
+def fx_snowtree(g, t, p, pal, s, dt):
+    """Le sapin de carte de Noël : étages verts, neige qui s'accumule, boules."""
+    tiers = 4
+    m = max(3, min(7, p["count"]))
+    v = t / 14
+    f = v - int(v)
+    snow = .62 * _ease(f / .6) * (1 - _snap((f - .88) / .08) if f > .88 else 1)
+    shake = .03 * math.sin(t * 38) * math.exp(-(f - .86) * 30) if f > .86 else 0
+    size = .045 + .025 * p["zoom"]
+    out = []
+    for i, (a, y, tan) in enumerate(zip(g.angle, g.y, _tangent(g))):
+        if y > .9:                              # l'étoile bat doucement
+            out.append(mix(GOLD, WHITE, .35 + .35 * math.sin(t * 3)))
+            continue
+        h = max(0, y) / .9 * tiers
+        j = min(tiers - 1, int(h))
+        cups = max(2, m * 2 - 2 * j)
+        w = (a + shake + j * .13) * cups
+        e = h - j - .26 * abs(math.sin(w * math.pi))
+        if e < 0 and j:                         # le bas de l'étage est en feston
+            j, e = j - 1, e + 1
+        c = mix((0, .75, .08), (0, .3, .05), _clamp(e))
+        if e < snow:
+            c = WHITE if e < snow - .06 else (.55, .8, 1)
+        d = math.hypot(((w + .5) % 1 - .5) / cups * tan, (e - .72) * .9 / tiers)
+        if d < size and f * 1.6 > noise(int(w + .5) % cups + 13 * j, 3):
+            c = pal[(int(w + .5) % cups + j) % len(pal)]
+            if d < size * .35:
+                c = mix(c, WHITE, .6)
+        out.append(c)
+    return out
+
+
+def fx_candle(g, t, p, pal, s, dt):
+    """Une bougie géante brûle, sa cire coule, puis une autre s'allume."""
+    sin = math.sin
+    v = t / 12
+    k = int(v)
+    f = v - k
+    wax, night = _tone(pal, k), _tone(pal, k + 1)
+    top = (.2 + .42 * _snap(f / .1)) if f < .1 else .62 - .34 * _clamp((f - .1) / .78)
+    burn = _ease((f - .06) / .06) * (1 - _ease((f - .9) / .05))
+    tall = (.3 + .1 * p["zoom"]) * burn * (1 + .08 * sin(t * 9) + .05 * sin(t * 17))
+    out = []
+    for a, y, tan in zip(g.angle, g.y, _tangent(g)):
+        b = a * math.tau
+        r = abs(_facing(a, .25)) * tan          # la flamme, vue de face
+        rim = top + .035 * sin(b * 4 + k)
+        if y < rim:
+            run = rim - y - (.1 + .1 * sin(b * 3 + k * 2) + .08 * sin(b * 7 + k))
+            c = mix(wax, WHITE, .55) if run < 0 else wax    # la cire qui coule
+            c = dim(c, .82 + .18 * sin(b * 2 + 1))
+        else:
+            q = (y - rim) / max(.01, tall)
+            lean = .05 * sin(t * 5 - y * 6)
+            wide = .15 * math.sqrt(max(0, 1 - q)) * (.55 + 1.5 * min(q, .35))
+            d = r + lean * math.cos(b) - wide
+            if q < 1 and d < 0:
+                c = _flame(.15 + .75 * q + .25 * _clamp(1 + d * 11))
+            else:                                   # la lueur autour
+                far = math.hypot(max(0, d), max(0, y - rim - tall))
+                c = mix(night, (1, .35, 0), .75 * burn * _clamp(1 - far / .22))
+        out.append(c)
+    return out
+
+
+effect("Costumes de Noël", fx_costume, "🎅", MAGIC3D,
+       {"taille": "Largeur de la ceinture"}, "#ff0010 #00b030 #0040ff")
+effect("Pull de Noël", fx_sweater, "🧶", MAGIC3D,
+       {"count": "Nombre de motifs", "taille": "Hauteur des rangs"},
+       "#ff0018 #00a038 #0048ff", count=5)
+effect("Gyroscope", fx_gyroscope, "🧭", MAGIC3D,
+       {"taille": "Largeur des anneaux"}, "#0030ff #ffb000 #ff0040 #00c060")
+effect("Sucette géante", fx_hypno, "🍭", MAGIC3D,
+       {"taille": "Largeur des bandes"}, "#ff0040 #ffb000 #0060ff #ff00a0")
+effect("Sapin enneigé", fx_snowtree, "🎄", MAGIC3D,
+       {"count": "Nombre de boules", "taille": "Taille des boules"},
+       "#ff0018 #ffb000 #0050ff", count=5)
+effect("Bougie géante", fx_candle, "🕯️", MAGIC3D,
+       {"taille": "Hauteur de la flamme"}, "#ff0020 #2000c0 #00a040 #6000c0")
+
+
+def _bands(pal, h, k=0, n=5):
+    """Grosses bandes de couleur, empilées selon la hauteur h."""
+    return _tone(pal, int(math.floor(h * n)) + k)
+
+
+def fx_tipsy(g, t, p, pal, s, dt):
+    """Un sapin pompette : il tangue, il a le hoquet, il tombe, il se redresse."""
+    v = t / 12
+    k = int(v)
+    f = v - k
+    u = _clamp(f / .8)
+    tilt = (.03 + .3 * u * u) * p["zoom"] * math.sin(t * 1.9)
+    side = (.03 + .24 * u * u) * p["zoom"] * math.sin(t * 1.3 + 1)
+    hic = 0
+    for w in (.22, .41, .52, .66, .74):
+        if f > w:
+            hic += .2 * math.exp(-(f - w) * 60)
+    if f > .8:                                  # la chute, puis « ça va, ça va »
+        fall = _ease((f - .8) / .06) * (1 - _snap((f - .89) / .08))
+        tilt = tilt * (1 - fall) * (f < .89) + 1.5 * fall
+        side *= 1 - _clamp((f - .8) / .06)
+    n = max(3, min(7, p["count"]))
+    out = []
+    for x, y, z in points(g):
+        h = y + tilt * (x - .5) * 2 + side * (z - .5) * 2 - hic - t * .045 + 9
+        c = _bands(pal, h, 0, n)
+        if h * n % 1 > .9:
+            c = mix(c, WHITE, .75)
+        out.append(_gone(c, 2 * hic))
+    return out
+
+
+def fx_fuse(g, t, p, pal, s, dt):
+    """Une mèche grimpe, fait un « pouf » ridicule… et ça explose pour de bon."""
+    v = t / 12
+    k = int(v)
+    f = v - k
+    old, new = _tone(pal, k), _tone(pal, k + 1)
+    laps, burn = 3, 1.02 * _clamp(f / .52)
+    wide = .1 + .045 * p["zoom"]
+    puff = _clamp((f - .53) / .12)
+    blast = _clamp((f - .74) / .2)
+    out = []
+    for i, (a, y, tan) in enumerate(zip(g.angle, g.y, _tangent(g))):
+        turn = y * laps - a
+        lap = math.floor(turn + .5)
+        across = abs(turn - lap)
+        at = (lap + a) / laps
+        c = old
+        if across < wide * 1.6 and f < .74:     # la mèche, grise puis en braise
+            c = (1, .3, 0) if at < burn else WHITE
+        q = math.hypot((at - burn) * laps * tan, across * .33)
+        if f < .53 and q < .12:
+            c = WHITE if q < .07 or noise(i, t * 12) > .5 else (1, .8, .1)
+        if 0 < puff < 1 and y > .97 - .2 * math.sin(puff * math.pi):
+            c = (.75, .75, .85)                 # pouf.
+        if blast:
+            e = 1.55 * blast ** .6 - (1 - y) - .07 * math.sin(a * math.tau * 6 + k)
+            if e > 0:
+                c = WHITE if e < .08 else _tone(pal, k + 1 + int(e * 5)) \
+                    if blast < .8 else new
+        out.append(c)
+    return out
+
+
+effect("Sapin pompette", fx_tipsy, "🍷", MAGIC3D,
+       {"count": "Nombre de bandes", "taille": "Force du tangage"},
+       "#ff0030 #ffb000 #0050ff #00c050", count=5)
+effect("Mèche allumée", fx_fuse, "🧨", MAGIC3D,
+       {"taille": "Grosseur de la mèche"}, "#0040ff #ff0060 #00b050 #8000ff #ffa000")
+
+
 def theme(icon, base, extra, colors, speed, length, trans, fade, first=()):
     return {"icon": icon, "base": base.split(","), "extra": extra.split(","),
             "colors": colors.split("|"), "speed": speed, "length": length,
@@ -2953,7 +5567,7 @@ THEMES = {
         "🧘", "Aurore boréale,Lampe à lave,Respiration,Dégradé qui défile,"
         "Océan,Galaxie,Plasma", "Lucioles,Scintillements",
         "#0040ff #00c0a0 #6000c0|#00ff80 #0080ff|#ff8040 #ff4080 #8000ff|"
-        "#80c0ff #ffffff|#a0ff80 #00c0c0|#ff80c0 #80a0ff|#ffd080 #ff8060",
+        "#4ea8ff #ffffff|#7bff4e #00c0c0|#ff4ea8 #4e7bff|#ffbe4e #ff714e",
         (.3, .6), (1.2, 1.8), SOFT, (4, 6)),
     "Dynamique": theme(
         "⚡", "Égaliseur,Boule à facettes,Tornade enchantée,Phare tournant,"
@@ -2968,9 +5582,9 @@ THEMES = {
         "🎄", "Neige,Illumination du sapin,Spirale,Bougies,"
         "Bandes de couleurs,Guirlandes empilées",
         "Scintillements,Neige,Poussière de fée",
-        "#ff0000 #00a020 #ffffff|#ffd070 #fff0d0|#80d0ff #ffffff #a0a0ff|"
-        "#00a0ff #ffffff|#ffb000 #ff0000 #006020|#c040ff #ff60c0 #ffc040|"
-        "#ffe0a0 #ffffff|#ff0000 #ffffff",
+        "#ff0000 #00a020 #ffffff|#ffc54e #fff0d0|#4ebeff #ffffff #4f4fff|"
+        "#00a0ff #ffffff|#ffb000 #ff0000 #006020|#c040ff #ff4eb9 #ffc040|"
+        "#ffc64f #ffffff|#ff0000 #ffffff",
         (.6, 1.1), (.9, 1.4), MAGIC, (2, 3)),
     "Boîte de nuit": theme(
         "🪩", "Laser éventail,Laser show,Laser balayage,Lasers croisés,"
@@ -3007,27 +5621,27 @@ THEMES = {
         "🎂", "Papillon,Comètes magiques,Illumination du sapin,Spirale,Bandes de couleurs,Galaxie",
         "Confettis,Scintillements,Feux d'artifice",
         "#ff4080 #ffc000 #00c0ff|#ff0000 #00c040 #0060ff #ffc000|"
-        "#a060ff #ffc0e0 #ffe060|#00e0a0 #ffb000 #ff4080",
+        "#954eff #ff50a9 #ffdc4e|#00e0a0 #ffb000 #ff4080",
         (.8, 1.4), (.8, 1.2), MAGIC, (1.5, 2.5), ["Gâteau d'anniversaire"]),
     "Nouvel An": theme(
         "🥂", "Fusées de fête,Feux d'artifice,Boule à facettes,"
         "Confettis,Galaxie",
         "Scintillements,Confettis,Feux d'artifice",
         "#ffd000 #ffffff|#ffd000 #ff0060 #00c0ff|rainbow #ffffff|"
-        "#ffffff #c0e0ff|#ffd000 #a040ff|#c0c0ff #ffd0ff #ffffe0",
+        "#ffffff #50a9ff|#ffd000 #a040ff|#5050ff #ff50ff #ffffe0",
         (1, 1.8), (.6, 1.2), LIVELY, (.8, 2),
         ["Compte à rebours", "Fusées de fête"]),
     "Amour": theme(
         "💘", "Cœurs qui montent,Cœur battant,Fleurs qui éclosent,Spirale,"
         "Anneaux du centre", "Scintillements,Lucioles,Poussière de fée",
-        "#ff0020 #ff40a0|#ff0060 #ff80c0 #ff0000|#ff0060 #ffffff|"
-        "#ff60a0 #ffd0e0 #c060ff", (.6, 1), (1, 1.4),
+        "#ff0020 #ff40a0|#ff0060 #ff4ea8 #ff0000|#ff0060 #ffffff|"
+        "#ff1060 #ff60b0 #b94eff", (.6, 1), (1, 1.4),
         "Fondu,Depuis le centre,Étincelles magiques", (2, 3.5)),
     "Tendresse": theme(
         "🤍", "Dégradé qui défile,Papillon,Galaxie,Lampe à lave,"
         "Illumination du sapin", "Lucioles,Scintillements",
-        "#ff80a0 #ffd0a0 #c080ff|#ffb060 #ff80c0|#a0d0ff #ffe0f0|"
-        "#ffe0a0 #ffffff", (.3, .65), (1.2, 1.7),
+        "#ff4e7b #ffa84f #a84eff|#ffa74e #ff4ea8|#4fa8ff #ff50ab|"
+        "#ffc64f #ffffff", (.3, .65), (1.2, 1.7),
         SOFT, (4, 6)),
     "Automne": theme(
         "🍁", "Feuilles d'automne,Feu,Bougies,Dégradé qui défile,Lampe à lave",
@@ -3037,12 +5651,12 @@ THEMES = {
     "Hiver": theme(
         "❄️", "Neige,Congère de neige,Aurore boréale,Cascade scintillante,"
         "Vitrail", "Neige,Scintillements,Pluie de météores",
-        "#ffffff #00c0ff|#80c0ff #0040ff #ffffff", (.4, .9), (1, 1.5),
+        "#ffffff #00c0ff|#4ea8ff #0040ff #ffffff", (.4, .9), (1, 1.5),
         "Fondu,Balayage vers le bas,Étincelles magiques", (2.5, 4)),
     "Printemps": theme(
         "🌷", "Fleurs qui éclosent,Papillon,Dégradé qui défile,Ballons",
         "Lucioles,Poussière de fée",
-        "#ff60a0 #80ff40 #ffd000|#40ff80 #ff80c0 #80c0ff", (.6, 1.1),
+        "#ff4e95 #80ff40 #ffd000|#40ff80 #ff4ea8 #4ea8ff", (.6, 1.1),
         (.9, 1.3), MAGIC, (2, 3)),
     "Été & océan": theme(
         "🏖️", "Océan,Plasma,Ballons,Grosse vague,Dégradé qui défile",
@@ -3066,7 +5680,8 @@ LIGHT = ["Scintillements", "Neige", "Lucioles", "Poussière de fée",
          "Pluie de météores", "Comètes magiques", "Éclairs",
          "Feux d'artifice", "Bulles qui éclatent", "Onde de choc"]
 # Les effets « Spéciaux » ne sortent jamais au hasard (sauf si on coche leur famille)
-NO_RANDOM = {n for n, v in EFFECTS.items() if v[2] == SPECIAL}
+# spéciaux, et effets trop détaillés pour bien rendre sur un sapin
+NO_RANDOM = {n for n, v in EFFECTS.items() if v[2] == SPECIAL} | {"Train de Noël"}
 
 
 def _keep(names):
@@ -3074,6 +5689,85 @@ def _keep(names):
                               if n in EFFECTS and n not in NO_RANDOM))
 
 
+for _n, _more in (
+        ("Féerie", [n for n in EFFECTS if EFFECTS[n][2] == MAGIC3D]),
+        ("Noël", [
+                    "Costumes de Noël", "Pull de Noël",
+                    "Sapin enneigé", "Bougie géante", "Sucette géante",
+                    "Marée",
+                    "Coups de pinceau",
+                    "Fusée",
+                    "Sablier lumineux", "Cathédrale de lumière",
+                    "Couronnes tournantes", "Tressage géant",
+                    "Torsion géante",
+                    "Étoile du sommet", "Givre magique", "Baguette magique",
+                  "Ruban enchanté", "Manège enchanté", "Tour de lumière",
+                  "Guirlande torsadée",
+                  "Sentier d'étoiles", "Cheveux d'ange",
+                  "Coup de minuit"]),
+        ("Espace", [
+                    "Fusée",
+                    "Planètes", "Portail magique",
+                    "Nébuleuse", "Éclipse", "Scanner holographique"]),
+        ("Hiver", [
+                    "Sapin enneigé", "Pull de Noël",
+                    "Avalanche", "Marée",
+                    "Givre magique"]),
+        ("Nouvel An", ["Mèche allumée", "Sapin pompette",
+                    "Gyroscope",
+                    "Fusée", "Pendule géant", "Course-poursuite",
+                    "Avalanche",
+                    "Sablier lumineux", "Rencontre des spirales",
+                    "Couronnes tournantes",
+                    "Phénix", "Étoile du sommet", "Bouquet final",
+                       "Coup de minuit",
+                       "Mâchoires", "Étoile tournante"]),
+        ("Dynamique", [
+                    "Mèche allumée",
+                    "Costumes de Noël",
+                    "Gyroscope", "Sucette géante",
+                    "Fusée", "Pendule géant", "Ressort",
+                    "Course-poursuite", "Avalanche",
+                    "Coups de pinceau",
+                    "Sablier lumineux",
+                    "Rencontre des spirales", "Coffre-fort", "Tressage géant",
+                    "Tourbillon montant", "Couronnes tournantes",
+                    "Torsion géante",
+                    "Mâchoires", "Quart de tour", "Moitié-moitié",
+                       "Flèches géantes",
+                       "Étoile tournante", "Dragon de lumière",
+                       "Toile de lumière",
+                       "Cyclone", "Volcan", "Cœur de lave"]),
+        ("Fête", ["Sapin pompette",
+                    "Mèche allumée",
+                    "Costumes de Noël",
+                    "Gyroscope", "Sucette géante",
+                    "Fusée", "Pendule géant", "Ressort",
+                    "Course-poursuite", "Avalanche",
+                    "Coups de pinceau",
+                    "Sablier lumineux",
+                    "Rencontre des spirales", "Coffre-fort", "Tressage géant",
+                    "Tourbillon montant", "Couronnes tournantes",
+                    "Torsion géante",
+                    "Manège enchanté", "Dragon de lumière", "Mâchoires",
+                  "Quart de tour",
+                  "Moitié-moitié", "Flèches géantes",
+                  "Étoile tournante"]),
+        ("Boîte de nuit", [
+                    "Gyroscope",
+                    "Pendule géant", "Ressort", "Course-poursuite",
+                    "Coffre-fort", "Rencontre des spirales", "Torsion géante",
+                    "Mâchoires", "Quart de tour", "Moitié-moitié",
+                           "Flèches géantes", "Étoile tournante"]),
+        ("Calme", [
+                    "Sapin enneigé",
+                    "Bougie géante", "Pull de Noël",
+                    "Marée",
+                    "Sablier lumineux", "Cathédrale de lumière",
+                    "Étoile du sommet", "Planètes", "Nébuleuse", "Cheveux d'ange"]),
+        ("Anniversaire", ["Manège enchanté", "Ruban enchanté",
+                          "Étoile tournante"])):
+    THEMES[_n]["base"] += _more
 LIGHT = _keep(LIGHT)
 for _t in THEMES.values():
     if _t:
@@ -3084,14 +5778,41 @@ for _t in THEMES.values():
 
 FAV = "Mes favoris"
 FAV_MUSIC = "Favoris musique"
-CALM_FX = {"Couleur fixe", "Aurore boréale", "Lampe à lave", "Respiration", "Dégradé qui défile",
+CALM_FX = {
+           "Sapin enneigé",
+           "Bougie géante", "Pull de Noël",
+           "Marée",
+           "Nébuleuse", "Cheveux d'ange",
+           "Sentier d'étoiles", "Éclipse",
+           "Givre magique",
+            "Étoile du sommet", "Baguette magique",
+           "Couleur fixe", "Aurore boréale", "Lampe à lave", "Respiration", "Dégradé qui défile",
            "Océan", "Galaxie", "Plasma", "Bougies", "Lucioles", "Neige",
            "Congère de neige", "Fleurs qui éclosent", "Rideau de scène",
            "Illumination du sapin", "Papillon", "Vitrail", "Bulle voyageuse",
            "Poussière de fée", "Cœur battant", "Feuilles d'automne",
            "Neige qui s'accumule", "Eau qui remplit",
            "Feux d'artifice"}
-LIVELY_FX = {"Tetris", "Bandes en sens inverse", "Spirales contraires", "Petits serpents", "Pluie numérique", "Ping-pong de lumière", "Laser show", "Laser éventail", "Laser balayage", "Lasers croisés",
+LIVELY_FX = {"Sapin pompette",
+             "Mèche allumée",
+             "Costumes de Noël",
+             "Gyroscope", "Sucette géante",
+             "Fusée", "Pendule géant", "Ressort",
+             "Course-poursuite", "Avalanche",
+             "Coups de pinceau",
+             "Rencontre des spirales",
+             "Coffre-fort", "Tressage géant",
+             "Tourbillon montant", "Couronnes tournantes",
+             "Torsion géante",
+             "Mâchoires",
+             "Quart de tour",
+             "Moitié-moitié",
+             "Flèches géantes",
+             "Étoile tournante",
+             "Cyclone", "Volcan",
+             "Bouquet final", "Cœur de lave", "Pluie rebondissante",
+             "Scanner holographique", "Dragon de lumière", "Phénix", "Toile de lumière",
+             "Tetris", "Bandes en sens inverse", "Spirales contraires", "Petits serpents", "Pluie numérique", "Ping-pong de lumière", "Laser show", "Laser éventail", "Laser balayage", "Lasers croisés",
              "Pluie de lasers", "Projecteurs", "Basses", "Boule à facettes", "Égaliseur", "Éclairs", "Onde de choc",
              "Tremblement de terre", "Glitch", "Big bang", "Lames tournantes",
              "Gyroscope fou", "Culbuto", "Tornade enchantée", "Confettis",
@@ -3118,7 +5839,52 @@ SLOW = ["Aurore boréale", "Lampe à lave", "Galaxie", "Océan", "Neige",
 
 
 DYNAMIC_ONLY = {"Big bang", "Stroboscope", "Ascenseurs fous"}   # violents
-FAVORED = {"Feu": 2.5}      # sort plus souvent
+NEW3D = [n for n, v in EFFECTS.items() if v[2] == MAGIC3D]
+# effets qui allument au moins 45 % du sapin : deux sur trois au hasard
+FULL = {"Sapin pompette",
+        "Mèche allumée",
+        "Costumes de Noël", "Pull de Noël",
+        "Gyroscope", "Sucette géante",
+        "Sapin enneigé", "Bougie géante",
+        "Fusée", "Pendule géant", "Ressort", "Course-poursuite",
+        "Marée",
+        "Avalanche",
+        "Coups de pinceau",
+        "Sablier lumineux",
+        "Rencontre des spirales", "Coffre-fort", "Cathédrale de lumière",
+        "Tressage géant",
+        "Tourbillon montant", "Couronnes tournantes",
+        "Torsion géante",
+        "Mâchoires", "Quart de tour",
+        "Moitié-moitié", "Flèches géantes", "Étoile tournante",
+        "Illumination du sapin", "Cyclone",
+        "Nébuleuse", "Bandes en sens inverse", "Océan",
+        "Spirale", "Spirales contraires", "Ruban enchanté", "Essaim d'étoiles",
+        "Anneaux du centre", "Tour de lumière", "Portail magique",
+        "Congère de neige", "Givre magique", "Guirlandes empilées",
+        "Baguette magique", "Papillon", "Éclipse", "Pulsations",
+        "Feu", "Scanner holographique", "Machine à laver",
+        "Coup de minuit", "Plasma", "Rideau de scène",
+        "Tremblement de terre", "Culbuto", "Bandes de couleurs",
+        "Vague qui remplit", "Dégradé qui défile"}
+
+
+def fuller(names, style, mood, done=None):
+    """Garde les effets qui remplissent le sapin quand c'est leur tour.
+    done : effets déjà tirés (au moins deux sur trois doivent bien remplir).
+    Les ambiances calmes et mes favoris ne sont pas filtrés."""
+    if style in ("Calme", FAV, FAV_MUSIC) or mood < 25:
+        return names
+    big = [n for n in names if n in FULL]
+    if not big or len(big) == len(names):
+        return names
+    if done is None:
+        return big if random.random() < .7 else [n for n in names if n not in FULL]
+    late = sum(n in FULL for n in done) * 3 < 2 * (len(done) + 1)
+    if late or random.random() < .25:
+        return big
+    return [n for n in names if n not in FULL]
+FAVORED = dict({"Feu": 2.5}, **{n: .9 for n in NEW3D})      # sort plus souvent
 
 
 # effets à bandes larges : ils sortent un peu plus souvent, et plus souvent collés
@@ -3218,23 +5984,129 @@ def with_sparkles(layers, percent, mood=50):
 
 # Règles du hasard (listes au hasard et ambiances rapides), effet par effet.
 # Les réglages faits à la main ne sont jamais limités.
-SPEED_MAX = {"Tornade enchantée": 1.0, "Comètes magiques": 2, "Papillon": 2,
+SPEED_MAX = {"Sapin pompette": 1.4,
+             "Mèche allumée": 1.4,
+             "Costumes de Noël": 1.4,
+             "Pull de Noël": 1.4,
+             "Gyroscope": 1.4, "Sucette géante": 1.4,
+             "Sapin enneigé": 1.4,
+             "Bougie géante": 1.4,
+             "Fusée": 1.4, "Pendule géant": 1.4, "Ressort": 1.4,
+             "Course-poursuite": 1.4, "Marée": 1.4,
+             "Avalanche": 1.4, "Coups de pinceau": 1.4,
+             "Sablier lumineux": 1.4,
+             "Rencontre des spirales": 1.4,
+             "Coffre-fort": 1.4, "Cathédrale de lumière": 1.4,
+             "Tressage géant": 1.4,
+             "Tourbillon montant": 1.4, "Couronnes tournantes": 1.4,
+             "Torsion géante": 1.4,
+             "Mâchoires": 1.4,
+             "Quart de tour": 1.4,
+             "Moitié-moitié": 1.4,
+             "Flèches géantes": 1.4,
+             "Étoile tournante": 1.4,
+             "Cyclone": 1.5, "Nébuleuse": 1.6,
+             "Scanner holographique": 1.5,
+             "Volcan": 1.3, "Éclipse": 1.4,
+             "Cheveux d'ange": 1.5, "Sentier d'étoiles": 1.4,
+             "Guirlande torsadée": 1.4,
+             "Coup de minuit": 1.2, "Bouquet final": 1.3,
+             "Cœur de lave": 1.3, "Pluie rebondissante": 1.4,
+             "Train de Noël": 1.5,
+             "Essaim d'étoiles": 1.4,
+             "Dragon de lumière": 1.5, "Planètes": 1.6, "Portail magique": 1.6,
+             "Phénix": 1.3, "Baguette magique": 1.5, "Étoile du sommet": 1.6,
+             "Givre magique": 1.4, "Ballet de fées": 1.5, "Ruban enchanté": 1.5,
+             "Toile de lumière": 1.4, "Tour de lumière": 1.5,
+             "Manège enchanté": 1.4,
+             "Tornade enchantée": 1.0, "Comètes magiques": 2, "Papillon": 2,
              "Bulles qui éclatent": 1.5, "Ola du stade": 2,
              "Tremblement de terre": 1.0, "Machine à laver": 2,
              "Ascenseurs fous": 2, "Balles rebondissantes": 2,
              "Spirales contraires": 2, "Petits serpents": 2.5,
              "Pluie de lasers": 1.5, "Pluie numérique": 2.5,
              "Ping-pong de lumière": 2, "Boule à facettes": 3}
-SPEED_MIN = {"Lampe à lave": 1.0, "Boule à facettes": 1.0}
-COUNT_MAX = {"Tornade enchantée": 5, "Double hélice": 7, "Chauves-souris": 8,
+SPEED_MIN = {n: .6 for n in NEW3D}
+SPEED_MIN.update({"Lampe à lave": 1.0, "Boule à facettes": 1.0})
+COUNT_MAX = {"Sapin pompette": 6,
+             "Pull de Noël": 6,
+             "Sapin enneigé": 6,
+             "Ressort": 5,
+             "Sablier lumineux": 8,
+             "Rencontre des spirales": 5,
+             "Coffre-fort": 6,
+             "Cathédrale de lumière": 6,
+             "Tressage géant": 4,
+             "Tourbillon montant": 5,
+             "Couronnes tournantes": 7,
+             "Torsion géante": 5,
+             "Mâchoires": 6, "Quart de tour": 5,
+             "Flèches géantes": 5, "Étoile tournante": 5,
+             "Cyclone": 4,
+             "Volcan": 6,
+             "Cheveux d'ange": 6, "Sentier d'étoiles": 5,
+             "Guirlande torsadée": 4,
+             "Cœur de lave": 7,
+             "Pluie rebondissante": 7, "Train de Noël": 5,
+             "Dragon de lumière": 2, "Planètes": 7, "Baguette magique": 7,
+             "Étoile du sommet": 6, "Givre magique": 6, "Ballet de fées": 6,
+             "Ruban enchanté": 6, "Toile de lumière": 7, "Tour de lumière": 8,
+             "Manège enchanté": 7,
+             "Tornade enchantée": 5, "Double hélice": 7, "Chauves-souris": 8,
              "Lames tournantes": 3, "Culbuto": 5, "Ascenseurs fous": 5,
              "Bulles qui éclatent": 9, "Spirales contraires": 3,
              "Ping-pong de lumière": 6, "Machine à laver": 7,
-             "Petits serpents": 11, "Spirale": 6, "Phare tournant": 6,
+             "Petits serpents": 12, "Spirale": 6, "Phare tournant": 6,
              "Anneaux du centre": 7}
-COUNT_MIN = {"Petits serpents": 4, "Spirale": 2, "Phare tournant": 2,
+COUNT_MIN = {"Sapin pompette": 4,
+             "Pull de Noël": 4,
+             "Sapin enneigé": 4,
+             "Ressort": 3,
+             "Sablier lumineux": 4,
+             "Rencontre des spirales": 3,
+             "Coffre-fort": 3,
+             "Cathédrale de lumière": 3,
+             "Tressage géant": 2,
+             "Tourbillon montant": 3,
+             "Couronnes tournantes": 4,
+             "Torsion géante": 2,
+             "Mâchoires": 3, "Quart de tour": 3,
+             "Flèches géantes": 3, "Étoile tournante": 3,
+             "Cyclone": 2,
+             "Volcan": 3,
+             "Cheveux d'ange": 3, "Sentier d'étoiles": 3,
+             "Guirlande torsadée": 2,
+             "Cœur de lave": 3,
+             "Pluie rebondissante": 3, "Train de Noël": 2,
+             "Essaim d'étoiles": 3,
+             "Planètes": 3, "Baguette magique": 3, "Étoile du sommet": 3,
+             "Givre magique": 2, "Ballet de fées": 3, "Ruban enchanté": 3,
+             "Toile de lumière": 3, "Tour de lumière": 3, "Manège enchanté": 3,
+             "Petits serpents": 8, "Spirale": 2, "Phare tournant": 2,
              "Anneaux du centre": 3}
-BANDED = {"Bandes de couleurs", "Spirale", "Phare tournant",
+BANDED = {"Sapin pompette",
+          "Mèche allumée",
+          "Costumes de Noël", "Pull de Noël",
+          "Gyroscope", "Sucette géante",
+          "Sapin enneigé", "Bougie géante",
+          "Fusée", "Pendule géant", "Ressort", "Course-poursuite",
+          "Marée",
+          "Avalanche",
+          "Coups de pinceau",
+          "Sablier lumineux",
+          "Rencontre des spirales", "Coffre-fort", "Cathédrale de lumière",
+          "Tressage géant",
+          "Tourbillon montant", "Couronnes tournantes",
+          "Torsion géante",
+          "Mâchoires",
+          "Quart de tour",
+          "Moitié-moitié",
+          "Flèches géantes",
+          "Étoile tournante",
+          "Scanner holographique", "Cyclone", "Volcan",
+          "Coup de minuit", "Guirlande torsadée",
+          "Nébuleuse", "Cœur de lave", "Portail magique", "Ruban enchanté", "Tour de lumière",
+          "Toile de lumière", "Manège enchanté", "Bandes de couleurs", "Spirale", "Phare tournant",
           "Anneaux du centre", "Tremblement de terre", "Culbuto",
           "Machine à laver", "Bandes en sens inverse", "Spirales contraires",
           "Rideau de scène", "Guirlandes empilées", "Tornade enchantée",
@@ -3244,6 +6116,8 @@ STRONG = ["#ff0000 #0060ff #ffd000 #00c040", "#ff00c0 #00ff40 #0040ff #ffa000",
           "#ff2000 #ffffff #0040ff", "#ffd000 #8000ff #00ffa0 #ff0000"]
 FIRE = ["#ff1800 #ffc000", "#ff3000 #ffa000 #ffff60", "#ff2000 #ff8000 #ffffff",
         "#ff0000 #ffd000"]
+LAVA = ["#ffb000 #ff3800 #a00000", "#ffc800 #ff5000 #c00040",
+        "#ffb000 #ff0050 #8000c0"]
 NO_LANES = ("Spirale", "Du centre vers l'extérieur", "Avant vers arrière",
             "Arrière vers avant")
 
@@ -3281,7 +6155,7 @@ def tune(name, p):
     if name == "Bandes en sens inverse":
         p["direction"] = random.choice([d for d in DIRECTIONS
                                         if d not in NO_LANES])
-    if name in ("Lampe à lave", "Lames tournantes"):
+    if name in ("Lampe à lave", "Lames tournantes") or name in NEW3D:
         p["bg"] = 0
     if name == "Lampe à lave":     # sans « tout en arc-en-ciel » : pas d'arc-en-ciel
         p["colors"] = [c for c in p["colors"] if c != RB] or ["#ff2000", "#6000a0"]
@@ -3303,6 +6177,9 @@ def tune(name, p):
                 break
         else:
             p["colors"] = PALETTES[0].split()
+    if name in ("Volcan", "Cœur de lave"):      # de la lave, pas du vert ni du bleu
+        p["colors"] = random.choice(LAVA).split()
+        p["rainbow"] = False
     if name == "Rideau de scène" and len(set(p["colors"])) < 2:
         p["colors"] = ["#c00000", "#ffc000", "#0040ff"][:3]
     return p
@@ -3310,8 +6187,8 @@ def tune(name, p):
 
 # Couleurs du hasard et des ambiances : fonds clairs (jamais de bleu terne),
 # couleurs bien distinctes entre elles, pas de jaune criard sur le sapin.
-BG_PASTEL = ["#ff9cc4", "#ff9cc4", "#ffc4dc", "#fff0e0", "#ffffff", "#70ff9c"]
-WARM_WHITE = "#ffe2b0"
+BG_PASTEL = ["#ff4f95", "#ff4f95", "#4ea8ff", "#fff0e0", "#ffffff", "#4eff84"]
+WARM_WHITE = "#ffca68"
 
 
 def _hsv(c):
@@ -3336,15 +6213,15 @@ def too_close(a, b):
 # Harmonies de couleurs toutes faites : le hasard et les ambiances piochent ici
 # (environ 2 fois sur 3) au lieu de tirer les teintes une par une.
 HARM_SOFT = [   # douces : des teintes voisines qui glissent l'une vers l'autre
-    "#00a0ff #00e0d0", "#1060ff #00c0d0 #ffffff", "#ff9cc4 #c8a0ff",
-    "#ffc4dc #ffffff #ffd8b8", "#ff80a0 #ffb070 #ffe0a0",
-    "#ff6040 #ffa040 #ffd870", "#00c0a0 #60e0ff #c0ffe0",
-    "#8060ff #c080ff #ff80d0", "#40a0ff #a0d8ff #ffffff",
-    "#80ffb0 #00c0a0 #ffffff", "#ff4060 #ff80a0 #ffd0e0",
-    "#a060ff #4060ff #00c0ff", "#ffb000 #ff6020 #ff2060",
-    "#00d080 #80ff60 #e0ff90", "#ffa0c0 #ffe0a0 #a0e0ff",
-    "#ff8060 #ff4080 #a040ff", "#0060ff #6040ff #c040ff",
-    "#ffe2b0 #ffb060", "#b0e0ff #ffb0d0", "#00b0b0 #ffa070"]
+    "#00a0ff #00e0d0", "#1060ff #00c0d0 #ffffff", "#ff4f95 #994fff",
+    "#ff5096 #ffffff #ff9e4f", "#ff4e7b #ff8030 #ffcf4e",
+    "#ff4020 #ff8820 #ffcf4e", "#00c0a0 #4edcff #50ffa9",
+    "#714eff #a84eff #ff4ebe", "#2070ff #4fc4ff #ffffff",
+    "#4eff91 #00c0a0 #ffffff", "#ff1040 #ff3080 #ff60c0",
+    "#954eff #4060ff #00c0ff", "#ffb000 #ff6020 #ff2060",
+    "#00d080 #71ff4e #ceff4e", "#ff4f8a #ffc64f #4fc6ff",
+    "#ff714e #ff4080 #a040ff", "#0060ff #6040ff #c040ff",
+    "#ffcb4e #ff9040", "#4fbaff #ff4f96", "#00b0b0 #ff894e"]
 HARM_BOLD = [   # franches : des couleurs vives qui tranchent bien ensemble
     "#ffffff #00ff00 #ff0000", "#ffffff #ffd040", "#ff0000 #ffffff",
     "#00ff40 #ffffff", "#ff0030 #ffd040", "#0060ff #ffffff #ff0030",
@@ -3364,7 +6241,7 @@ HARM_VIVID = [  # vives et saturées, bien lumineuses, qui se marient bien
     "#00ffa0 #0090ff #c000ff", "#ff0000 #ff7000 #ff00a0",
     "#00d0ff #ff6a00", "#ff0070 #00ffb0", "#c000ff #ffc000",
     "#00ff40 #ff0060 #ffe000", "#2090ff #ff3050 #ffffff",
-    "#ff3000 #00e0b0", "#ff80ff #00ffe0 #ffff40",
+    "#ff3000 #00e0b0", "#ff4eff #00ffe0 #ffff40",
     "#80ff00 #ff0090 #00c0ff", "#ff9000 #ff0050 #b000ff",
     "#00ffff #ff00ff #ffff00", "#40ff00 #00a0ff #ff0090",
     "#ff0050 #ff9000 #ffffff", "#7000ff #00ff70 #ffffff",
@@ -3384,12 +6261,29 @@ HARM_VIVID = [  # vives et saturées, bien lumineuses, qui se marient bien
     "#00b0ff #ff2080 #ffe040", "#ff1030 #ff00e0 #ffffff",
     "#00ffd0 #0040ff #ff0070", "#ffa000 #00ff60 #00a0ff",
     "#ff0000 #ff00ff", "#00ff80 #ffff00 #ff00a0 #00a0ff",
-    "#ff6000 #ff0080 #8000ff #00c0ff"]
+    "#ff6000 #ff0080 #8000ff #00c0ff",
+    # pierres précieuses
+    "#ff0028 #00b84a #0038ff #9400ff", "#ff0028 #0038ff", "#00b84a #9400ff #ffb000",
+    # coucher de soleil
+    "#ff7800 #ff1800 #ff0078 #7800ff", "#ff9600 #ff0050 #5000ff", "#ffa800 #ff2a00 #c800a0",
+    # lagon
+    "#0030ff #00b4ff #00ffb4", "#0050ff #00e6c8 #28ff50", "#0018ff #00d2ff",
+    # paon
+    "#0028ff #00b464 #ffb400", "#0046ff #00c8a0 #ffa000 #7800ff", "#00a05a #0032ff",
+    # néon
+    "#ff0096 #00f0ff #78ff00", "#ff00d2 #00ff78", "#00f0ff #ff0096 #ffd200",
+    # braise
+    "#ff0800 #ff5a00 #ffb400", "#d20000 #ff7800", "#ff1e00 #ffaa00 #ff0050",
+    # bonbons
+    "#ff00a0 #ff7800 #6eff00 #8c00ff", "#ff0082 #6eff00", "#ff5a00 #ff00b4 #00d2ff",
+    # Noël royal
+    "#e60014 #00a032 #ffb400", "#e60014 #ffb400", "#00a032 #ffb400 #ffffff",
+    "#d2003c #007832 #ffaa00"]
 HARM_XMAS = [   # vert, rouge, blanc, or
     "#ff0000 #00c040 #ffffff", "#ff0000 #00ff40", "#00a040 #ffffff #ffd040",
     "#c00020 #ffd040 #ffffff", "#00c050 #ffd040", "#ff0020 #ffffff",
     "#00b040 #ff2040 #ffd040", "#ffffff #ffd040 #ff0020",
-    "#00c060 #80ffb0 #ffffff", "#ff2040 #ffa0b0 #ffffff"]
+    "#00c060 #4eff91 #ffffff", "#ff2040 #ff4f6d #ffffff"]
 
 
 def pick_harmony(style=None):
@@ -3407,6 +6301,57 @@ def pick_harmony(style=None):
     cols = random.choice(pool).split()
     k = random.randrange(len(cols))
     return cols[k:] + cols[:k]
+
+
+# Effets où beaucoup de couleurs se lisent bien : au hasard, ils en reçoivent
+# souvent 4 ou 5, et de temps en temps 6 ou 7.
+RICH_FX = {
+    "Bandes de couleurs", "Spirale", "Phare tournant", "Anneaux du centre",
+    "Vague qui remplit", "Grosse vague", "Dégradé qui défile",
+    "Rideau de scène", "Guirlandes empilées", "Plasma", "Scintillements",
+    "Illumination du sapin", "Papillon", "Lampe à lave", "Galaxie",
+    "Bulle voyageuse", "Bulles qui éclatent", "Fusées de fête", "Culbuto",
+    "Tremblement de terre", "Machine à laver", "Big bang", "Ascenseurs fous",
+    "Laser éventail", "Laser show", "Bandes en sens inverse",
+    "Spirales contraires", "Petits serpents", "Boule à facettes",
+    "Portail magique", "Planètes", "Étoile du sommet", "Ruban enchanté",
+    "Tour de lumière", "Manège enchanté", "Essaim d'étoiles", "Cyclone",
+    "Nébuleuse", "Sentier d'étoiles", "Guirlande torsadée", "Bouquet final",
+    "Pluie rebondissante", "Mâchoires", "Quart de tour", "Moitié-moitié",
+    "Flèches géantes", "Étoile tournante", "Sablier lumineux",
+    "Rencontre des spirales", "Coffre-fort", "Cathédrale de lumière",
+    "Tressage géant", "Tourbillon montant", "Couronnes tournantes",
+    "Torsion géante", "Fusée", "Ressort", "Course-poursuite", "Marée",
+    "Avalanche", "Coups de pinceau", "Pull de Noël", "Gyroscope",
+    "Sucette géante", "Sapin enneigé", "Sapin pompette", "Mèche allumée",}
+RICH_HUES = ["#ff0000", "#ff6000", "#ffb000", "#00ff30", "#00ffc0", "#00b0ff",
+             "#0030ff", "#8000ff", "#ff00b0"]
+RICH_XMAS = ["#ff0000", "#00c030", "#ffb000", "#0040ff", "#ffffff", "#ff5000",
+             "#c000ff"]
+
+
+def rich_colors(name, cols, style=None):
+    """Ajoute parfois des teintes vives bien différentes, jamais deux couleurs
+    voisines à la suite."""
+    if name not in RICH_FX or RB in cols:
+        return cols
+    luck = random.random()
+    if luck >= .5:
+        return cols
+    want = random.randint(4, 5) if luck < .37 else random.randint(6, 7)
+    out = list(dict.fromkeys(c for c in cols if c != "#000000"))
+    more = list(RICH_XMAS if style == "Noël" else RICH_HUES)
+    random.shuffle(more)
+    for c in more:
+        if len(out) >= want:
+            break
+        if not any(too_close(c, o) for o in out):
+            out.append(c)
+    line = [out.pop(0)]
+    while out:                          # la suivante contraste avec la précédente
+        out.sort(key=lambda c: -math.dist(hex_rgb(c), hex_rgb(line[-1])))
+        line.append(out.pop(random.randrange(min(2, len(out)))))
+    return line
 
 
 def nice_bg(p, keep=False):
@@ -3457,6 +6402,7 @@ def random_layers(count, style="Aucun thème", base=None, opts=None,
         else:
             pool = [n for n in EFFECTS if n not in NO_RANDOM
                     and EFFECTS[n][2] != MUSIC]
+        pool = fuller(pool, style, opts.get("mood", 50))
         base = random.choices(
             pool, [weight(n, opts.get("mood", 50)) for n in pool])[0]
     extras = th["extra"] if th else LIGHT
@@ -3509,6 +6455,8 @@ def random_layers(count, style="Aucun thème", base=None, opts=None,
                 c for q in (th["colors"] if th else PALETTES)
                 for c in q.split()]
                 + ["#ff0000", "#00c0ff", "#ff00c0", "#00ff60"])
+        if i == 0:
+            p["colors"] = rich_colors(name, p["colors"], style)
         # largeur des bandes : « 100 = collées » sort bien plus souvent
         if "100 = coll" in " ".join(EFFECTS[name][3].values()) and "size" in EFFECTS[name][3]:
             p["size"] = 100 if random.random() < .65 else random.randint(60, 90)
@@ -3542,6 +6490,19 @@ def chosen_groups(names):
     return ([FAV] if FAV in names else []) + (
         [FAV_MUSIC] if FAV_MUSIC in names else []) + [
         f for f in FAMILIES if f in names]
+
+
+def dj_groups(names):
+    """Choix du mode DJ : tous les effets sans les musicaux, les musicaux, et les
+    favoris. Rien de choisi : tout. Un ancien choix par famille devient « Tous »."""
+    got = chosen_groups(names)
+    out = [g for g in got if g in (FAV, FAV_MUSIC)]
+    plain = [f for f in FAMILIES if f != MUSIC]
+    if any(f in plain for f in got) or not got:
+        out += plain
+    if MUSIC in got or not got:
+        out.append(MUSIC)
+    return out
 
 
 def resolve_pool(pool, groups, stars, music_stars):
@@ -3579,28 +6540,28 @@ def chosen_themes(names):
 # calme/dynamique, transitions) et durée moyenne visée d'un effet.
 _STATIC = "Compte à rebours"
 MOODS = {
-    "Noël": ("Noël", "Neige,Illumination du sapin,Spirale,"
+    "Noël": ("Noël", "Costumes de Noël,Pull de Noël,Sapin enneigé,Bougie géante,Sucette géante,Marée,Coups de pinceau,Fusée,Sablier lumineux,Cathédrale de lumière,Couronnes tournantes,Tressage géant,Torsion géante,Quart de tour,Moitié-moitié,Étoile tournante,Flèches géantes,Guirlande torsadée,Sentier d'étoiles,Cheveux d'ange,Coup de minuit,Essaim d'étoiles,Étoile du sommet,Givre magique,Baguette magique,Ruban enchanté,Manège enchanté,Ballet de fées,Tour de lumière,Portail magique,Planètes,Toile de lumière,Neige,Illumination du sapin,Spirale,"
              "Bougies,Bandes de couleurs,Guirlandes empilées,"
              "Neige qui s'accumule,Congère de neige,Cascade scintillante,Feu,"
              "Rideau de scène,Lucioles,Poussière de fée,Comètes magiques,"
              "Aurore boréale,Eau qui remplit,Pluie de météores,"
              "Ping-pong de lumière,Spirales contraires,Feux d'artifice",
              25, 30, 20, 55),
-    "Nouvel An": ("Nouvel An", "Fusées de fête,Feux d'artifice,"
+    "Nouvel An": ("Nouvel An", "Mèche allumée,Sapin pompette,Gyroscope,Fusée,Pendule géant,Course-poursuite,Avalanche,Sablier lumineux,Rencontre des spirales,Couronnes tournantes,Mâchoires,Étoile tournante,Bouquet final,Coup de minuit,Sentier d'étoiles,Pluie rebondissante,Essaim d'étoiles,Phénix,Dragon de lumière,Étoile du sommet,Ballet de fées,Portail magique,Toile de lumière,Planètes,Baguette magique,Fusées de fête,Feux d'artifice,"
                   "Boule à facettes,Confettis,Galaxie,Comètes magiques,"
                   "Pluie de météores,Kaléidoscope,Onde de choc,"
                   "Cascade scintillante,Ola du stade,Tornade enchantée,"
                   "Illumination du sapin,Laser show,Ping-pong de lumière,"
                   "Anneaux du centre,Bandes de couleurs,Spirale,Ballons",
                   50, 75, 65, 35),
-    "Calme": ("Calme", "Aurore boréale,Lampe à lave,Respiration,"
+    "Calme": ("Calme", "Sapin enneigé,Bougie géante,Pull de Noël,Marée,Sablier lumineux,Cathédrale de lumière,Nébuleuse,Cheveux d'ange,Éclipse,Sentier d'étoiles,Givre magique,Étoile du sommet,Baguette magique,Planètes,Ruban enchanté,Portail magique,Aurore boréale,Lampe à lave,Respiration,"
               "Dégradé qui défile,Océan,Galaxie,Plasma,Lucioles,"
               "Illumination du sapin,Bougies,Neige,Cœur battant,Poussière de fée,"
               "Papillon,Bulle voyageuse,Feux d'artifice,"
               "Eau qui remplit,Vitrail,Fleurs qui éclosent,Couleur fixe,"
               "Congère de neige,Rideau de scène,Cascade scintillante",
               10, 8, 10, 60),
-    "Dynamique": ("Dynamique", "Égaliseur,Boule à facettes,Tornade enchantée,"
+    "Dynamique": ("Dynamique", "Mèche allumée,Costumes de Noël,Gyroscope,Sucette géante,Fusée,Pendule géant,Ressort,Course-poursuite,Avalanche,Coups de pinceau,Sablier lumineux,Rencontre des spirales,Coffre-fort,Tressage géant,Tourbillon montant,Couronnes tournantes,Torsion géante,Mâchoires,Quart de tour,Moitié-moitié,Flèches géantes,Étoile tournante,Cyclone,Volcan,Cœur de lave,Scanner holographique,Bouquet final,Pluie rebondissante,Essaim d'étoiles,Dragon de lumière,Phénix,Portail magique,Toile de lumière,Tour de lumière,Planètes,Ballet de fées,Égaliseur,Boule à facettes,Tornade enchantée,"
                   "Phare tournant,Kaléidoscope,Anneaux du centre,Grosse vague,"
                   "Lames tournantes,Gyroscope fou,Tremblement de terre,"
                   "Big bang,Culbuto,Laser show,Lasers croisés,Pluie de lasers,"
@@ -3610,7 +6571,7 @@ MOODS = {
                   "Tetris,Damier 3D,Glitch,Machine à laver,Ascenseurs fous,"
                   "Comètes magiques,Confettis,Fusées de fête,Feux d'artifice",
                   25, 90, 80, 30),
-    "Fête": ("Fête", "Boule à facettes,Confettis,Égaliseur,Fusées de fête,"
+    "Fête": ("Fête", "Sapin pompette,Mèche allumée,Costumes de Noël,Gyroscope,Sucette géante,Fusée,Pendule géant,Ressort,Course-poursuite,Avalanche,Coups de pinceau,Sablier lumineux,Rencontre des spirales,Coffre-fort,Tressage géant,Tourbillon montant,Couronnes tournantes,Torsion géante,Mâchoires,Quart de tour,Moitié-moitié,Flèches géantes,Étoile tournante,Bouquet final,Pluie rebondissante,Scanner holographique,Cyclone,Essaim d'étoiles,Dragon de lumière,Phénix,Manège enchanté,Ballet de fées,Tour de lumière,Planètes,Ruban enchanté,Portail magique,Toile de lumière,Boule à facettes,Confettis,Égaliseur,Fusées de fête,"
              "Kaléidoscope,Bulles qui éclatent,Balles rebondissantes,"
              "Machine à laver,Damier 3D,Petits serpents,Pluie numérique,"
              "Ping-pong de lumière,Gelée tremblotante,Laser éventail,"
@@ -3638,7 +6599,7 @@ def mood_items(name, favs, fmem, music_stars, spark_pct=None):
         batch = random_show(want, 1, None, [style] if style else None,
                             {"spark": spark, "mood": mood, "trans": trans},
                             favs, fmem, music_stars, names or None,
-                            force_style=style)
+                            force_style=style, fill=True)
         batch = [b for b in batch if b["layers"][0]["effect"] != _STATIC]
         if not batch:
             break
@@ -3660,7 +6621,29 @@ def mood_items(name, favs, fmem, music_stars, spark_pct=None):
 def cycle_seconds(name, p):
     """Durée d'un tour complet de l'effet à vitesse 1 (0 = sans fin)."""
     fixed = {"Tetris": 90, "Neige qui s'accumule": 16, "Congère de neige": 26,
-             "Eau qui remplit": 24, "Illumination du sapin": 9}
+             "Eau qui remplit": 24, "Illumination du sapin": 9,
+             "Portail magique": 16.7, "Phénix": 6.7, "Baguette magique": 10,
+             "Givre magique": 10, "Ruban enchanté": 11.8,
+             "Toile de lumière": 12.5, "Tour de lumière": 15.4,
+             "Manège enchanté": 16.7, "Train de Noël": 11.8,
+             "Essaim d'étoiles": 11.1,
+             "Volcan": 12.5, "Éclipse": 13.3,
+             "Sapin pompette": 12,
+             "Mèche allumée": 12,
+             "Costumes de Noël": 24,
+             "Pull de Noël": 11,
+             "Sapin enneigé": 14,
+             "Bougie géante": 12, "Fusée": 6, "Pendule géant": 9, "Ressort": 4,
+             "Course-poursuite": 9, "Marée": 8,
+             "Avalanche": 5,
+             "Sablier lumineux": 15,
+             "Rencontre des spirales": 6.5,
+             "Coffre-fort": 9, "Cathédrale de lumière": 13,
+             "Tressage géant": 9,
+             "Tourbillon montant": 5, "Couronnes tournantes": 10,
+             "Torsion géante": 6.5,
+             "Sentier d'étoiles": 11.4, "Guirlande torsadée": 14.3,
+             "Coup de minuit": 16.7, "Bouquet final": 14.3}
     if name in fixed:
         return fixed[name]
     if name == "Guirlandes empilées":
@@ -3671,7 +6654,8 @@ def cycle_seconds(name, p):
 
 
 def random_show(number, count, seconds, styles, opts=None, stars=(),
-                memory=None, music_stars=(), pool=None, force_style=None):
+                memory=None, music_stars=(), pool=None, force_style=None,
+                fill=False):
     """Une suite d'effets qui puise dans un ou plusieurs thèmes.
 
     seconds = None : la durée est choisie selon le thème et l'effet.
@@ -3687,6 +6671,8 @@ def random_show(number, count, seconds, styles, opts=None, stars=(),
         while len(order) < number:
             last = order[-1][0] if order else None
             cand = [n for n in names if n != last] or names
+            if fill:
+                cand = fuller(cand, force_style, opts["mood"], [n for n, _ in order])
             name = random.choices(cand, [
                 weight(n, opts["mood"]) / (1 + 1.5 * uses.get(n, 0))
                 for n in cand])[0]
@@ -3713,6 +6699,10 @@ def random_show(number, count, seconds, styles, opts=None, stars=(),
 
         order = [(n, st) for st in styles if THEMES.get(st)
                  for n in THEMES[st]["first"]][:number]
+        thin = [o for o in order if o[0] not in FULL and o[1] != "Calme"]
+        if opts["mood"] >= 25:      # les effets fins du thème : un sur trois au plus
+            for o in thin[max(1, number // 3):]:
+                order.remove(o)
         uses, turn = {}, []
         for n, _ in order:
             uses[n] = uses.get(n, 0) + 1
@@ -3723,6 +6713,7 @@ def random_show(number, count, seconds, styles, opts=None, stars=(),
             style = turn.pop()
             last = order[-1][0] if order else None
             pool = [n for n in pool_of(style) if n != last] or pool_of(style)
+            pool = fuller(pool, style, opts["mood"], [n for n, _ in order])
             name = random.choices(pool, [
                 weight(n, opts["mood"]) / (1 + 1.5 * uses.get(n, 0))
                 for n in pool])[0]
@@ -3765,7 +6756,6 @@ def random_show(number, count, seconds, styles, opts=None, stars=(),
     return items
 
 
-
 # ---------------------------------------------------------------- Mode DJ
 DJ_GAUGES = {"speed": (0, 80), "sparkle": (0, 10), "bright": (0, 100),
              "interval": (0, 30), "flash": (0, 40), "accel": (0, 60),
@@ -3776,7 +6766,7 @@ DJ_GAUGES = {"speed": (0, 80), "sparkle": (0, 10), "bright": (0, 100),
 def dj_settings(d=None):
     """Réglages du mode DJ, vérifiés (mini <= maxi, de 0 à 100)."""
     d = d if isinstance(d, dict) else {}
-    out = {"on": False, "themes": chosen_groups(d.get("themes", [])), "g": {}}
+    out = {"on": False, "themes": dj_groups(d.get("themes", [])), "g": {}}
     got = d.get("g") if isinstance(d.get("g"), dict) else {}
     for k, (lo, hi) in DJ_GAUGES.items():
         try:
@@ -3968,7 +6958,6 @@ class DJ:
         return out, light
 
 
-
 def minutes(text):
     h, m = str(text).split(":")
     return int(h) * 60 + int(m)
@@ -4013,6 +7002,168 @@ def clean_slots(slots):
     return out
 
 
+GAME_HUES = ((1, 0, .06), (1, .6, 0), (0, .6, 1), (.55, 0, 1))
+GAME_WORLDS = (((0, .5, 1), (0, .9, .8)), ((1, .55, 0), (1, .1, 0)),
+               ((1, 0, .1), (1, 0, .6)), ((0, .8, .1), (0, .3, 1)),
+               ((1, .3, 0), (.8, 0, .6)), ((.1, .15, 1), (.6, 0, 1)),
+               ((1, 0, .5), (1, .5, 0)), ((.6, 0, 1), (0, .6, 1)),
+               ((1, .7, 0), (0, .7, .2)), ((1, 0, .1), (0, .4, 1)))
+GAME_TIME = {"shot": .8, "hit": .5, "boom": 1.2, "boss": 2.6, "storm": 1.5,
+             "lost": 1.3, "coal": 1.0, "win": 3.4, "over": 3.0, "wink": 1.3}
+
+
+class GameLight:
+    """Le sapin réagit au jeu Sapinova. Tant que des nouvelles du jeu arrivent,
+    ces couleurs passent devant ; ensuite l'affichage normal reprend seul."""
+
+    def __init__(self):
+        self.until, self.t, self.fx = 0.0, 0.0, []
+        self.base = GAME_WORLDS[0]
+
+    def on(self):
+        return time.monotonic() < self.until
+
+    def feed(self, events):
+        """Reçoit les coups joués. Renvoie vrai si le jeu vient de commencer."""
+        new = not self.on()
+        if new:
+            self.fx = []
+            self.base = GAME_WORLDS[0]
+        hold = 1.8
+        for e in list(events)[:30]:
+            kind, h = str(e.get("k")), int(e.get("h") or 0)
+            y = max(0.0, min(1.0, float(e.get("y") or 0)))
+            if kind != "wink":
+                hold = 4.0
+            hue = GAME_HUES[h % 4]
+            last = next((f["base"] for f in reversed(self.fx) if "base" in f),
+                        self.base)
+            if kind == "world":
+                self.add("boom", hue, 0, GAME_WORLDS[h % 10])
+            elif kind == "boom":
+                boss = bool(e.get("boss"))
+                self.add("boss" if boss else "boom", hue, y,
+                         (hue, last[0] if last[0] != hue else last[1]),
+                         min(9, int(e.get("n") or 0)))
+            elif kind == "goal":
+                self.add("boss", hue, .5, (hue, last[0] if last[0] != hue
+                                           else last[1]), 9)
+            elif kind == "wink":
+                self.add("wink", hue, .5, ((1, 0, .1), (1, 0, .5)))
+            elif kind in GAME_TIME:
+                self.add(kind, hue, y)
+        self.until = max(self.until, time.monotonic() + hold)
+        return new
+
+    def add(self, kind, hue, y, base=None, n=0):
+        f = {"k": kind, "c": hue, "y": y, "t": 0.0, "n": n}
+        if base:
+            f["base"] = base
+        self.fx = self.fx[-7:] + [f]
+
+    def waves(self, base, a, y):
+        """Le fond : deux couleurs vives en larges vagues qui montent."""
+        u = y * 1.7 - self.t * .22 + .1 * math.sin(a * math.tau + self.t)
+        return base[int(math.floor(u * 2)) % 2]
+
+    def frame(self, g, dt):
+        self.t += dt
+        for f in self.fx:
+            f["t"] += dt
+            if f["t"] >= GAME_TIME[f["k"]] and "base" in f:
+                self.base = f["base"]
+        self.fx = [f for f in self.fx if f["t"] < GAME_TIME[f["k"]]]
+        out = [self.waves(self.base, a, y) for a, y in zip(g.angle, g.y)]
+        for f in self.fx:
+            self.paint(g, f, f["t"] / GAME_TIME[f["k"]], out)
+        return out
+
+    def paint(self, g, f, q, out):
+        kind, hue, y0, t = f["k"], f["c"], f["y"], self.t
+        spots = list(zip(g.angle, g.y))
+        if kind == "shot":                      # la boule traverse le sapin
+            at = 1.25 * q ** .8 - .1
+            for i, (a, y) in enumerate(spots):
+                d = abs(y - at)
+                if d < .1:
+                    out[i] = WHITE if d < .045 else hue
+        elif kind == "hit":
+            for i, (a, y) in enumerate(spots):
+                d = abs(abs(y - y0) - .3 * q)
+                if d < .06 * (1 - q) + .01:
+                    out[i] = WHITE if q < .4 else hue
+        elif kind in ("boom", "boss"):          # tout est repeint depuis l'impact
+            big = kind == "boss"
+            front = 1.6 * min(1, q * (1.6 if big else 1.1)) ** .75
+            rings = f["n"] >= 3 or big
+            for i, (x, y, z) in enumerate(points(g)):
+                e = front - math.dist((x, y, z), (.5, y0, .5))
+                if e < 0:
+                    continue
+                if e < .08:
+                    out[i] = WHITE
+                    continue
+                c = self.waves(f["base"], *spots[i])
+                if rings and q < .85:           # série : des anneaux de fête
+                    c = GAME_HUES[int(e * 6) % 4]
+                    if noise(i, t * 4) > .82:
+                        c = WHITE
+                elif e < .3:
+                    c = hue
+                out[i] = c
+        elif kind == "storm":
+            slot = int(t * 12)
+            for i, (a, y) in enumerate(spots):
+                z = a + .1 * math.sin(y * 17 + slot * 2.4)
+                if abs(_wrap(z * 3 - noise(slot, 2.5) * 3)) < .2:
+                    out[i] = WHITE
+                elif slot % 3 == 0:
+                    out[i] = GOLD
+        elif kind in ("lost", "coal", "over"):  # ça coule du haut, puis ça s'en va
+            c = (.5, 0, 1) if kind == "coal" else (1, 0, 0)
+            down, up = _ease(q * 2.2), _ease((q - .55) / .45)
+            for i, (a, y) in enumerate(spots):
+                w = .06 * math.sin(a * math.tau * 4)
+                if 1.1 - 1.25 * down + w < y < 1.15 - 1.3 * up + w:
+                    out[i] = c
+        elif kind == "win":                     # farandole de victoire
+            inn, end = 1.1 * _ease(q / .15), 1.1 * _ease((q - .85) / .15)
+            for i, (a, y) in enumerate(spots):
+                if end < y < inn:
+                    j = int((y * 1.5 - a + t * .9) * 4)
+                    out[i] = WHITE if noise(i, t * 5) > .85 else GAME_HUES[j % 4]
+        elif kind == "wink":                    # il rougit, et un éclat fait le tour
+            for i, (a, y) in enumerate(spots):
+                c = self.waves(f["base"], a, y)
+                if abs(_wrap(a - 1.6 * q)) < .07 and q < .8:
+                    c = WHITE
+                if y < q * 5:
+                    out[i] = c
+
+
+def film_list(items):
+    """Relit les effets d'un spectacle ; ce qui est abîmé est laissé de côté."""
+    out = []
+    for f in list(items or [])[:FILM_CEIL]:
+        try:
+            out.append({
+                "name": str(f["name"])[:40],
+                "layers": [clean(dict(p)) for p in f["layers"]],
+                "loop": max(2, min(60, int(f["loop"]))),
+                "play": max(5, min(7200, int(f["play"]))),
+                "trans": f.get("trans") if f.get("trans") in TRANSITIONS
+                else "Aucune",
+                "trans_time": max(1, min(10, int(f.get("trans_time", 2))))})
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def clock(text):
+    """« 17:30 » est-elle une heure valable ?"""
+    return bool(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(text)))
+
+
 class Engine:
     def __init__(self):
         self.lock = threading.RLock()
@@ -4029,7 +7180,7 @@ class Engine:
         self.music = {"react": REACTS[0], "gain": 50}
         self.dj = dj_settings()
         self.djrun = DJ()
-        self.perf = {"fps": 0, "calc": 0, "worst": 0, "pauses": 0, "neterr": 0}
+        self.perf = {"fps": 0, "calc": 0, "worst": 0, "uneven": 0, "native": False, "part": 0, "pauses": 0, "neterr": 0}
         self.pingms = []         # temps de réponse des guirlandes (test de fluidité)
         self.show_name = ""
         self.devices = {}      # ip -> Twinkly connectée
@@ -4048,6 +7199,45 @@ class Engine:
         self.autostart = False
         self.spark_pct = 50         # scintillements : valeur de départ des ambiances et du hasard
         self.sleep_at = 0.0         # minuteur d'extinction (heure d'arrêt)
+        self.rev = int(time.time() * 1000)  # change quand les listes ou réglages lourds changent
+        self.soft = True            # bords adoucis
+        self.native = None          # envoi confié à Java (application Android)
+        self.sendmode = "pauses"    # pauses, tour (à tour de rôle) ou bloc
+        self.vivid = 60             # intensité des couleurs (0 = telles quelles)
+        # --- version d'essai : recherche des saccades
+        self.preload = 2            # images calculées d'avance
+        self.cuts = list(CUTS)      # tâches coupées : check, memory, file
+        self.flush = False          # refaire les images d'avance tout de suite
+        self.coming = collections.deque()   # ce que montrent les images d'avance
+        self.trace = collections.deque(maxlen=3000)     # (fin, durée ms, quoi)
+        self.hits = []              # appuis sur « Ça vient de saccader »
+        # --- spectacle gardé dans la mémoire des guirlandes
+        self.stage = []             # {"name", "layers", "loop", "play"} (secondes)
+        self.film_total = 0         # images que gardent les guirlandes (0 = inconnu)
+        self.film_rate = [0, 0]     # cadence demandée, cadence gardée
+        self.film_ids = []          # films mis par l'appli (identifiants)
+        self.film_limits = {}       # limites mesurées ou rencontrées
+        self.film_cap = {"films": FILM_MAX, "memory": 100}   # limites choisies
+        self.film_part = []         # films passés d'un envoi raté
+        self.stages = []            # spectacles enregistrés, avec leur nom
+        self.game = GameLight()     # réactions au jeu Sapinova
+        self.film_one = ""          # spectacle d'une version d'essai, en un seul film
+        # minuterie gardée dans les guirlandes : marche appli fermée
+        self.film_timer = {"on": False, "start": "17:00", "end": "23:00"}
+        self.recorded = False       # les guirlandes jouent seules leur mémoire
+        self.film = {"busy": False, "step": "", "pct": 0, "error": "",
+                     "ask": "", "memory": [], "kind": "", "kept": 0}
+        self.wifi = None            # état du Wi-Fi (application)
+        self.outbox = None          # images préparées par step() pour l'envoi à l'heure
+        self.queue = collections.deque()    # (heure d'envoi, [(guirlande, octets)])
+        self.ready = threading.Event()
+        self.spot_id = int(time.time() * 1000)
+        self.saver = None           # réveille le fil d'enregistrement (application)
+        self.save_lock = threading.Lock()
+        self.journal_cache = None
+        self.spots = (None, [])     # positions des LED déjà arrondies pour l'aperçu
+        self.lan = (-1e9, "?")
+        self.swept = time.monotonic()       # dernier ménage de la mémoire
         self.kept = {}              # dernière vérification réussie de chaque guirlande
         self.dark = False           # sapin éteint (noir envoyé) sans rendre la main à la guirlande
         self.dark_slot = None
@@ -4073,7 +7263,7 @@ class Engine:
         self.status = "Appuie sur Chercher mes guirlandes."
         self.first_run = not os.path.exists(SAVE)
         self.welcomed = not self.first_run
-        self.fps = FPS           # images par seconde envoyées (10 à 60)
+        self.fps = FPS           # images par seconde envoyées (automatique)
         self.autoupd = True      # recherche automatique de mise à jour
         self.last_check = 0.0
         self.load()
@@ -4090,7 +7280,7 @@ class Engine:
                 it for it in self.playlist.items
                 if not any(EFFECTS[l["effect"]][2] == "Musique"
                            for l in it["layers"])]
-            self.show_name = "Spectacle au hasard"
+            self.show_name = "Liste au hasard"
             self.playlist.start()
             self.playing_list = True
             try:
@@ -4109,6 +7299,11 @@ class Engine:
 
     def apply(self, d):
         try:
+            clear = without_gone(dict(d, layers=None))
+            clear["layers"] = without_gone(d.get("layers") or [])
+            if clear.get("items") != d.get("items"):
+                clear.pop("resume", None)
+            d = clear
             for n, p in d.get("settings", d.get("memory", {})).items():
                 if n in EFFECTS:
                     self.memory[n] = clean(dict(p, effect=n))
@@ -4138,6 +7333,45 @@ class Engine:
             self.dj = dj_settings(d.get("dj"))
             self.autostart = bool(d.get("autostart"))
             self.nyear = bool(d.get("nyear"))
+            self.soft = bool(d.get("soft", True))
+            EDGES["on"] = self.soft
+            if d.get("sendmode") in SENDMODES:
+                self.sendmode = d["sendmode"]
+            try:
+                self.preload = max(1, min(PRELOAD_MAX, int(d.get("preload", 2))))
+            except (TypeError, ValueError):
+                self.preload = 2
+            self.cuts = [c for c in d.get("cuts", CUTS) or [] if c in CUTS]
+            self.recorded = bool(d.get("recorded"))
+            self.film_ids = [str(x) for x in d.get("film_ids") or []][-200:]
+            rate = d.get("film_rate")
+            if isinstance(rate, list) and len(rate) == 2:
+                self.film_rate = [float(rate[0]), float(rate[1])]
+            self.film_total = max(0, int(d.get("film_total") or 0))
+            self.film_one = str(d.get("film_one") or "")
+            q = d.get("film_timer")
+            if isinstance(q, dict) and clock(q.get("start")) and clock(q.get("end")):
+                self.film_timer = {"on": bool(q.get("on")), "start": q["start"],
+                                   "end": q["end"]}
+            try:
+                q = d.get("film_limits") or {}
+                self.film_limits = {k: max(0, int(q[k])) for k in (
+                    "films", "list", "images") if k in q}
+                q = d.get("film_cap") or {}
+                self.film_cap = {
+                    "films": max(1, min(FILM_CEIL, int(q.get("films", FILM_MAX)))),
+                    "memory": max(10, min(100, int(q.get("memory", 100))))}
+            except (TypeError, ValueError, AttributeError):
+                pass
+            self.stage += film_list(d.get("stage"))
+            for x in list(d.get("stages") or [])[:STAGES_MAX]:
+                if isinstance(x, dict) and film_list(x.get("items")):
+                    self.stages.append({"name": str(x.get("name"))[:40],
+                                        "items": film_list(x["items"])})
+            try:
+                self.vivid = max(0, min(100, int(d.get("vivid", 60))))
+            except (TypeError, ValueError):
+                self.vivid = 60
             try:
                 self.spark_pct = max(0, min(100, int(d.get("spark_pct", 50))))
             except (TypeError, ValueError):
@@ -4146,10 +7380,6 @@ class Engine:
                 self.welcomed = bool(d["welcomed"])
             if "autoupd" in d:
                 self.autoupd = bool(d["autoupd"])
-            try:
-                self.fps = max(10, min(60, int(d.get("fps", FPS))))
-            except (TypeError, ValueError):
-                self.fps = FPS
             try:
                 self.last_check = float(d.get("last_check", 0))
             except (TypeError, ValueError):
@@ -4179,21 +7409,66 @@ class Engine:
         except (KeyError, ValueError, TypeError) as e:
             self.status = "Anciens réglages en partie illisibles : %s" % e
 
+    def save_soon(self):
+        """Enregistre dans un fil à part, sans faire attendre les images."""
+        if self.saver:
+            self.saver.set()
+        else:
+            self.save()
+
+    def save_loop(self):
+        while True:
+            self.saver.wait()
+            time.sleep(1)           # regroupe les réglages qui se suivent
+            self.saver.clear()
+            start = time.monotonic()
+            self.save()
+            self.mark("enregistrement des réglages", start)
+
     def save(self):
-        with self.lock:
-            d = {k: getattr(self, k) for k in (
-                "memory", "layers", "wanted", "seen", "ranges", "bright",
-                "flip_y", "flip_z", "favorites", "shows",
-                "stars", "music_stars", "music", "dj", "night", "schedule",
-                "tzoff", "djwarned", "remote", "tokens", "autostart", "nyear", "spark_pct",
-                "welcomed", "autoupd", "last_check", "fps")}
-            d.update(items=self.playlist.items, loop=self.playlist.loop,
-                     resume={"list": bool(self.playing_list),
-                             "dj": bool(self.dj["on"]),
-                             "index": self.playlist.index})
+        with self.save_lock:
+            with self.lock:         # copie rapide ; l'écriture se fait après
+                d = {k: getattr(self, k) for k in (
+                    "layers", "wanted", "seen", "ranges", "bright",
+                    "flip_y", "flip_z",
+                    "stars", "music_stars", "music", "dj", "night", "schedule",
+                    "tzoff", "djwarned", "remote", "tokens", "autostart", "nyear", "soft", "vivid", "sendmode", "preload", "cuts", "stage",
+                    "stages", "film_ids", "film_total", "film_rate",
+                    "film_limits", "film_cap", "film_one",
+                    "film_timer", "recorded", "spark_pct",
+                    "welcomed", "autoupd", "last_check")}
+                d.update(loop=self.playlist.loop,
+                         resume={"list": bool(self.playing_list),
+                                 "dj": bool(self.dj["on"]),
+                                 "index": self.playlist.index})
+                head = json.dumps(d, ensure_ascii=False)
+                memory = list(self.memory.items())
+                items = list(self.playlist.items)
+                favorites = list(self.favorites)
+                shows = [(sh["name"], list(sh["items"])) for sh in self.shows]
+
+            def pack(seq):
+                """Par petits morceaux : le moteur peut passer entre deux."""
+                out = []
+                for i in range(0, len(seq), 20):
+                    out.append(json.dumps(seq[i:i + 20], ensure_ascii=False)[1:-1])
+                    time.sleep(0)
+                return "[" + ", ".join(out) + "]"
+            text = "".join([
+                head[:-1],
+                ', "memory": {', ", ".join(
+                    json.dumps(k, ensure_ascii=False) + ": "
+                    + json.dumps(v, ensure_ascii=False) for k, v in memory), "}",
+                ', "items": ', pack(items),
+                ', "favorites": ', pack(favorites),
+                ', "shows": [', ", ".join(
+                    '{"name": %s, "items": %s}' % (
+                        json.dumps(n, ensure_ascii=False), pack(it))
+                    for n, it in shows), "]}"])
             try:
-                with open(SAVE, "w", encoding="utf-8") as f:
-                    json.dump(d, f, ensure_ascii=False)
+                with open(SAVE + ".tmp", "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(SAVE + ".tmp", SAVE)
             except OSError as e:
                 self.status = "Réglages non enregistrés : %s" % e
 
@@ -4203,8 +7478,11 @@ class Engine:
 
     def rebuild(self):
         """Réunit les LED de toutes les guirlandes dans un seul sapin."""
+        self.flush = getattr(self, "preload", 2) > 2
         with self.lock:
             ips = self.active()
+            self.fps = auto_fps([(getattr(self.devices[ip], "info", None)
+                                  or {}).get("frame_rate") for ip in ips])
             every = [c for ip in ips for c in self.coords_of[ip]]
             if not every:
                 self.geo = Geometry(demo_coords(), self.flip_y, self.flip_z)
@@ -4323,13 +7601,17 @@ class Engine:
                 f.write("\n".join(lines) + "\n")
         except OSError:
             pass
+        self.journal_cache = None
+        self.rev += 1
 
     def journal_text(self):
-        try:
-            with open(self.journal_path(), encoding="utf-8") as f:
-                return f.read()
-        except OSError:
-            return ""
+        if self.journal_cache is None:
+            try:
+                with open(self.journal_path(), encoding="utf-8") as f:
+                    self.journal_cache = f.read()
+            except OSError:
+                return ""
+        return self.journal_cache
 
     def check_last_stop(self):
         """Au démarrage : l'appli précédente a-t-elle été coupée sans prévenir ?"""
@@ -4427,7 +7709,8 @@ class Engine:
                 d = {k: getattr(self, k) for k in (
                     "memory", "layers", "wanted", "ranges", "bright", "flip_y",
                     "flip_z", "favorites", "shows", "stars", "music_stars",
-                    "music", "dj", "night", "schedule", "autostart", "fps")}
+                    "music", "dj", "night", "schedule", "autostart", "soft", "vivid",
+                    "stage", "stages", "film_timer")}
                 d.update(sapin="backup", version=VERSION,
                          items=self.playlist.items, loop=self.playlist.loop)
                 d["dj"] = dict(self.dj, on=False)
@@ -4492,6 +7775,8 @@ class Engine:
         try:
             if not isinstance(d.get("layers", []), list):
                 raise ValueError("layers")
+            d = dict(without_gone(dict(d, layers=None)),
+                     layers=without_gone(d.get("layers", [])))
             for p in d.get("layers", []):
                 clean(dict(p))
             for it in d.get("items", []):
@@ -4503,6 +7788,8 @@ class Engine:
             self.playlist.stop()
             self.favorites[:] = []
             self.shows[:] = []
+            if "stage" in d:        # absent des sauvegardes d'avant la 1.10
+                self.stage, self.stages = [], []
             d = {k: v for k, v in d.items() if k not in ("remote", "tokens")}
             d.pop("resume", None)
             self.apply(d)
@@ -4511,8 +7798,7 @@ class Engine:
             self.preview = None
             self.stack = Stack(self.layers)
             self.sel = 0
-            self.rebuild()
-            self.save()
+            self.rebuild()          # enregistré à la fin de l'action
             self.import_ok = True
         except Exception:
             self.import_ok = False
@@ -4632,11 +7918,17 @@ class Engine:
         d = self.devices.get(ip)
         if d is None:
             return
+        start, token = time.monotonic(), getattr(d, "token", None)
         try:
             d.start()
+            self.mark("interrogation d'une guirlande", start)
+            if getattr(d, "token", None) != token:  # les images d'avance ont l'ancien code
+                self.mark("autre appareil sur la guirlande")
+                self.flush = True
             self.fails[ip] = 0
             self.kept[ip] = time.monotonic()
         except Exception as e:
+            self.mark("guirlande sans réponse", start)
             self.perf["neterr"] += 1
             self.status = "Guirlande injoignable : %s" % e
             self.note("RESEAU : guirlande injoignable (%s)" % e)
@@ -4671,6 +7963,7 @@ class Engine:
         self.force_on = False
         if not self.live:
             self.set_live(True)
+        self.drop_frames()
         self.dark = True
         self.dark_slot = self.sched_current()[0]
         self.off_at = time.time()
@@ -4693,6 +7986,8 @@ class Engine:
         self.dark = False
         self.kept.clear()
         self.live = on
+        if on:
+            self.recorded = False
         for ip in self.active():
             d = self.devices[ip]
             self.safely(d.start if on else d.stop)
@@ -4766,7 +8061,7 @@ class Engine:
                     for ip in self.active():
                         d = self.devices[ip]
                         try:
-                            d.send([BLACK] * d.n)
+                            self.deliver(d, [BLACK] * d.n)
                         except OSError as e:
                             self.status = "Envoi impossible : %s" % e
                 return
@@ -4778,7 +8073,9 @@ class Engine:
                 if "vitesse" in self.music["react"]:
                     dt *= .5 + 1.6 * (m["bass"] * .6 + m["mid"] * .4)
             colors = None
-            if self.preview:
+            if self.game.on() and not self.nyear_end:
+                colors = self.game.frame(self.geo, dt)
+            elif self.preview:
                 colors = self.preview.frame(self.geo, dt)
             elif self.dj["on"]:
                 favs, fmem = self.fav_view()
@@ -4799,43 +8096,236 @@ class Engine:
             for ip in self.active():
                 d = self.devices[ip]
                 try:
-                    d.send([dim(c, light)
-                            for c in colors[start:start + d.n]])
+                    self.deliver(d, vivid(colors[start:start + d.n],
+                                          max(0.0, min(1.0, light)),
+                                          1 + self.vivid / 50))
                 except OSError as e:
                     self.status = "Envoi impossible : %s" % e
                     self.note("RESEAU : envoi impossible (%s)" % e)
                 start += d.n
 
+    def calm(self):
+        """Vrai au milieu d'un effet : ni changement récent, ni changement proche."""
+        pl = self.playlist
+        if self.preview or not self.playing_list or not pl.items:
+            return True
+        item = pl.items[min(max(pl.index, 0), len(pl.items) - 1)]
+        return (pl.old is None and pl.elapsed > 2
+                and item["duration"] - pl.elapsed > 1)
+
+    def sweep(self, spare):
+        """Ménage de la mémoire une fois par minute, juste après l'envoi d'une
+        image, au milieu d'un effet et avec de la marge avant la suivante."""
+        wait = time.monotonic() - self.swept
+        if gc.isenabled() or wait < 60 or "memory" in self.cuts:
+            return
+        if (self.calm() and spare > .5 / self.fps) or wait > 180:
+            start = time.monotonic()
+            gc.collect(1)
+            self.mark("ménage de la mémoire", start)
+            self.swept = time.monotonic()
+
+    def deliver(self, d, colors):
+        """Envoi immédiat, ou mise de côté pour le fil d'envoi (voir run)."""
+        if self.outbox is None:
+            d.send(colors)
+        else:
+            self.outbox.append((d, d.pack(colors)))
+
     def run(self):
-        last = window = time.time()
-        frames, busy, worst = 0, 0.0, 0.0
-        nxt = time.monotonic()
+        """Calcule les images un peu en avance (environ 0,1 s). Chacune reçoit
+        son heure d'envoi, et l'effet avance exactement de l'écart entre deux
+        heures : un calcul plus ou moins long ne se voit plus sur le sapin.
+        Quand on écoute la musique, une seule image d'avance, pour rester
+        dans le rythme."""
+        thread_priority(-12)
+        precise_sleep()
+        if not self.native:
+            threading.Thread(target=self.sender, daemon=True).start()
+        prev = time.monotonic()
+        due = prev + 1 / self.fps
+        cost, frames, busy, window = .005, 0, 0.0, prev
+        before, index = None, -1
         while True:
-            start = time.time()
-            gap = start - last
+            period = 1 / self.fps
+            count = (1 if hearing() else min(2, self.preload)
+                     if self.nyear_end or self.dark or self.sched_off()
+                     or self.game.on() else self.preload)
+            if count == 2:
+                count = max(2, math.ceil(.1 * self.fps))
+            ahead = period * count
+            now = time.monotonic()
+            if self.flush or due - now > ahead + 1.5 * period:
+                self.flush = False      # on jette l'avance et on repart d'ici
+                self.drop_frames()
+                self.black_at = 0.0     # le noir, s'il en faut, part tout de suite
+                due = prev = now + 2 * period
+            elif self.preload > 2 and count > 2 and due - now > 3 * period:
+                time.sleep(max(min(cost, .03), period / 4 - cost))    # avance refaite en douceur
+            wait = due - ahead - time.monotonic()
+            if wait > 0:
+                self.sweep(due - time.monotonic())
+                time.sleep(max(0, due - ahead - time.monotonic()))
+            start = time.monotonic()
+            dt, prev = max(0, min(.2, due - prev)), due
+            self.outbox = []
+            with self.lock:
+                self.step(dt)
+                box, self.outbox = self.outbox, None
+                key = (self.live, self.dark, self.sched_off(), self.sched_current()[0])
+                pl = self.playlist
+                if self.preload > 2 and not self.flush:
+                    self.coming.append((
+                        due, self.dots(self.colors), pl.index,
+                        (pl.current, pl.elapsed), self.now_names()))
+                    self.showing()      # retire ce qui est déjà passé
+                elif self.coming:
+                    self.coming.clear()
+            if key != before and self.preload > 2:     # allumage, extinction, plage horaire
+                before, self.flush = key, True
+                self.coming.clear()
+                continue
+            before = key
+            if self.flush:
+                continue
+            if pl.index != index:
+                index = pl.index
+                self.trace.append((due, 0, "changement d'effet"))
+            if time.monotonic() - start > .06:
+                self.mark("calcul long", start)
+            if self.native:
+                try:
+                    self.native.submit(due, period, self.frame_blob(box))
+                except Exception as e:      # secours : envoi en Python
+                    self.log("Envoi Java abandonné : %s" % e)
+                    self.native = None
+                    self.perf["native"] = False
+                    threading.Thread(target=self.sender, daemon=True).start()
+            if not self.native:
+                self.queue.append((due, box))
+                self.ready.set()
+            now = time.monotonic()
+            cost = max(now - start, cost * .9 + (now - start) * .1)
+            busy, frames = busy + now - start, frames + 1
+            if now - window >= 2:
+                self.perf["calc"] = round(busy / frames * 1000, 1)
+                window, frames, busy = now, 0, 0.0
+                if self.native:
+                    try:
+                        self.native_stats()
+                    except Exception:
+                        pass
+            due += period
+            if due < now + min(cost, .2):       # calcul trop lent : on décale l'heure
+                if now - due > 1:
+                    print(time.strftime("%H:%M:%S"),
+                          "PAUSE : Android a arrêté le programme %.0f s"
+                          % (now - due), flush=True)
+                due = now + min(cost, .2) + .002
+
+    def frame_blob(self, box):
+        """Une image pour l'envoi en Java : pour chaque morceau, l'adresse, la
+        pause à respecter avant lui (µs), sa taille et son contenu."""
+        out, first = [], True
+        for d, buf in box:
+            for k, data in enumerate(d.packets(buf)):
+                if self.sendmode == "bloc" or first:
+                    pause = 0
+                elif self.sendmode == "tour" and k == 0:
+                    pause = int(1e6 / self.fps / len(box))
+                else:
+                    pause = 700 if k else 450
+                first = False
+                out.append(socket.inet_aton(d.ip)
+                           + struct.pack(">IH", pause, len(data)) + data)
+        return base64.b64encode(b"".join(out)).decode()
+
+    def native_events(self):
+        """Accrocs relevés par l'envoi en Java : fin (s), durée (ms), quoi."""
+        for e in str(self.native.events()).split("|"):
+            if e:
+                t, ms, what = e.split(";")
+                self.trace.append((float(t), float(ms), what))
+
+    def native_stats(self):
+        """Mesures prises par l'envoi en Java, pour le Diagnostic."""
+        self.native_events()
+        v = str(self.native.stats()).split(";", 5)
+        self.perf.update(fps=float(v[0]), worst=int(v[1]), uneven=int(v[2]),
+                         part=float(v[3]))
+        self.perf["pauses"] += int(v[4])
+        if v[5]:
+            self.status = "Envoi impossible : %s" % v[5]
+            self.note("RESEAU : envoi impossible (%s)" % v[5])
+
+    def drop_frames(self):
+        """Oublie les images prêtes mais pas encore envoyées (extinction)."""
+        self.coming.clear()
+        self.queue.clear()
+        if self.native:
+            self.native.clear()
+
+    def sender(self):
+        """Envoie chaque image à son heure exacte, avant tout autre travail."""
+        thread_priority(-18)
+        precise_sleep()
+        burst = Burst()
+        last = window = time.monotonic()
+        frames, uneven, worst = 0, 0, 0.0
+        while True:
+            try:
+                item = self.queue[0]
+            except IndexError:
+                self.ready.wait(.5)
+                self.ready.clear()
+                continue
+            due, box = item
+            if due - time.monotonic() > .06:
+                time.sleep(.05)         # la file peut être vidée entre-temps
+                continue
+            time.sleep(max(0, due - time.monotonic()))
+            try:
+                if self.queue[0] is not item:
+                    continue
+                self.queue.popleft()
+                if self.queue and self.queue[0][0] < time.monotonic():
+                    continue            # en retard : l'image suivante la remplace
+            except IndexError:          # vidée entre-temps (extinction)
+                continue
+            now = time.monotonic()
+            try:
+                if all(hasattr(d, "packets") for d, _ in box):
+                    parts = [[(d.ip, p) for p in d.packets(buf)]
+                             for d, buf in box]
+                    if self.sendmode == "bloc":
+                        burst.send(sum(parts, []))
+                    elif self.sendmode == "tour" and len(parts) > 1:
+                        # chaque guirlande à son tour, réparties sur l'image
+                        gap = 1 / self.fps / len(parts)
+                        for k, part in enumerate(parts):
+                            if k:
+                                time.sleep(max(0, min(
+                                    gap, now + k * gap - time.monotonic())))
+                            burst.spaced(part)
+                    elif parts:
+                        burst.spaced(sum(parts, []))
+                else:
+                    for d, buf in box:
+                        d.push(buf)
+            except OSError as e:
+                self.status = "Envoi impossible : %s" % e
+                self.note("RESEAU : envoi impossible (%s)" % e)
+            gap, period = now - last, 1 / self.fps
             if gap > .5:
                 self.perf["pauses"] += 1
-            worst = max(worst, gap)
-            if gap > 1:
-                print(time.strftime("%H:%M:%S"),
-                      "PAUSE : Android a arrêté le programme %.0f s" % gap,
-                      flush=True)
-            dt, last = max(0, min(.2, gap)), start
-            self.step(dt)
-            done = time.time()
-            busy, frames = busy + done - start, frames + 1
-            if done - window >= 2:     # mesure affichée dans l'onglet Guirlandes
-                self.perf.update(fps=round(frames / (done - window), 1),
-                                 calc=round(busy / frames * 1000, 1),
-                                 worst=int(worst * 1000))
-                window, frames, busy, worst = done, 0, 0.0, 0.0
-            # cadence sur une horloge fixe : on vise l'heure exacte de l'image
-            # suivante, sans dériver ; en retard, on enchaîne sans accumuler
-            nxt += 1 / self.fps
-            now = time.monotonic()
-            if nxt < now - 1 / self.fps:
-                nxt = now
-            time.sleep(max(.001, nxt - now))
+            if abs(gap - period) > period * .25:
+                uneven += 1
+            worst, last, frames = max(worst, gap), now, frames + 1
+            if now - window >= 2:       # vraie régularité de l'envoi (Diagnostic)
+                self.perf.update(fps=round(frames / (now - window), 1),
+                                 worst=int(worst * 1000),
+                                 uneven=round(100 * uneven / frames))
+                window, frames, uneven, worst = now, 0, 0, 0.0
 
     def keepalive(self):
         count = 0
@@ -4852,6 +8342,8 @@ class Engine:
                 if self.schedule["slots"]:
                     self.sched_apply(slot)
                     self.sched_pending = True
+            if self.recorded or self.film["busy"]:  # la guirlande joue seule
+                self.sched_pending = self.auto_pending = False
             if self.sched_pending:
                 if self.live:
                     self.sched_pending = False
@@ -4866,8 +8358,10 @@ class Engine:
                     self.auto_resume()
             elif self.auto_pending and (self.schedule["on"] or not self.autostart):
                 self.auto_pending = False
-            if count % 15 == 0:
+            if count % 15 == 0 and "file" not in self.cuts:
+                start = time.monotonic()
                 self.beat(False)
+                self.mark("petit fichier", start)
             # recherche automatique : au lancement puis au plus une fois par jour
             if (self.autoupd and self.welcomed and count % 20 == 2
                     and time.time() - self.last_check > 20 * 3600
@@ -4875,7 +8369,7 @@ class Engine:
                 self.last_check = time.time()
                 self.save()
                 threading.Thread(target=self.check_update, daemon=True).start()
-            if self.live:
+            if self.live and "check" not in self.cuts:
                 # une fois par minute : chaque demande peut faire hésiter la
                 # guirlande en pleine animation ; après un échec, on insiste
                 for ip in self.active():
@@ -4885,7 +8379,7 @@ class Engine:
             sig = (self.live, bool(self.playing_list), bool(self.dj["on"]))
             if sig != self.sig:
                 self.sig = sig
-                self.save()
+                self.save_soon()
             missing = [i for i in list(self.wanted) if i not in self.devices]
             if missing and count % 5 == 0 and not self.busy:
                 for ip in missing:
@@ -4894,42 +8388,27 @@ class Engine:
                         self.summary()
 
     # -- page web
-    def state(self):
+    def state(self, known=None):
+        """État pour l'écran. « known » : version des listes que la page a
+        déjà ; si elle est à jour, on ne renvoie que la partie légère."""
         with self.lock:
-            return {
+            light = {
+                "rev": self.rev,
+                "soft": self.soft, "vivid": self.vivid,
+                "sendmode": self.sendmode,
+                "preload": self.preload, "cuts": self.cuts,
+                "ready": len(self.coming) if self.preload > 2 else self.preload,
+                "hits": len(self.hits),
+                "film": self.film_view(),
                 "autostart": self.autostart, "nyear": self.nyear,
                 "dark": self.dark,
                 "lit": bool(self.live and not self.dark and not self.sched_off()),
                 "spark_pct": self.spark_pct,
                 "sleep_left": max(0, int(self.sleep_at - time.time())) if self.sleep_at else 0,
                 "welcomed": self.welcomed, "autoupd": self.autoupd,
-                "journal": self.journal_text(),
-                "effects": {n: {"icon": v[1], "family": v[2], "sliders": v[3],
-                                "direction": v[5] or n in ORIENT,
-                                "orient": ORIENT[n][1] if n in ORIENT else None,
-                                "origin": n in ORIGIN_EFFECTS,
-                                "flow": n in FLOW_EFFECTS}
-                            for n, v in EFFECTS.items()},
-                "families": FAMILIES, "origins": ORIGINS, "flows": FLOWS, "stars": self.stars,
-                "music_stars": self.music_stars,
-                "directions": DIRECTIONS, "transitions": TRANSITIONS,
-                "modes": MODES, "spark_styles": SPARK_STYLES, "spark_cmodes": SPARK_CMODES,
                 "layers": self.layers, "sel": self.sel,
-                "items": [{"names": [p["effect"] for p in i["layers"]],
-                           "duration": i["duration"],
-                           "transition": i["transition"],
-                           "trans_time": i["trans_time"]}
-                          for i in self.playlist.items],
-                "favorites": [{"name": f["name"], "star": f.get("star", False),
-                               "names": [p["effect"] for p in f["layers"]]}
-                              for f in self.favorites],
                 "previewing": self.previewing if self.preview else -1,
-                "themes": dict(
-                    [("Aucun thème", "🎲")]
-                    + ([(FAV, "⭐")] if self.fav_view()[0] else [])
-                    + ([(FAV_MUSIC, "🎵")] if self.music_stars else [])
-                    + [(n, t["icon"]) for n, t in THEMES.items() if t]),
-                "perf": dict(self.perf), "now": self.now_names(),
+                "perf": dict(self.perf), "now": self.showing()[3],
                 "fps": self.fps, "pingms": self.pingms,
                 "framerates": [(getattr(d, "info", None) or {}).get("frame_rate")
                                for d in self.devices.values()
@@ -4939,15 +8418,12 @@ class Engine:
                            mode=self.djrun.mode,
                            level=int(self.djrun.score * 100),
                            bpm=int(self.djrun.bpm)),
-                "shows": [{"name": sh["name"], "count": len(sh["items"]),
-                           "seconds": sum(i["duration"] for i in sh["items"])}
-                          for sh in self.shows],
                 "loop": self.playlist.loop, "playing": self.playing_list,
-                "index": self.playlist.index, "live": self.live,
+                "index": self.showing()[1], "live": self.live,
                 "bright": self.bright, "flip_y": self.flip_y,
                 "djwarn": self.djwarned, "import_ok": self.import_ok, "version": VERSION, "upd": dict(self.upd),
                 "remote": {"on": self.remote["on"], "pin": self.remote["pin"],
-                           "url": "http://%s:%d" % (lan_ip(), (SERVER_PORT or PORT))},
+                           "url": "http://%s:%d" % (self.lan_url(), (SERVER_PORT or PORT))},
                 "sched": dict(self.schedule, night=self.night,
                               clock="%02d:%02d" % divmod(self.clock(), 60),
                               mode=((self.sched_current()[1] or {}).get("mode")
@@ -4965,13 +8441,177 @@ class Engine:
                             "online": ip in self.devices,
                             "range": self.ranges.get(ip, [0, 100])}
                            for ip, label in sorted(self.seen.items())]}
+            if known == self.rev:
+                return light
+            return dict(light, **{
+                "journal": self.journal_text(),
+                "effects": {n: {"icon": v[1], "family": v[2], "sliders": v[3],
+                                "direction": v[5] or n in ORIENT,
+                                "orient": ORIENT[n][1] if n in ORIENT else None,
+                                "origin": n in ORIGIN_EFFECTS,
+                                "flow": n in FLOW_EFFECTS}
+                            for n, v in EFFECTS.items()},
+                "families": FAMILIES, "origins": ORIGINS, "flows": FLOWS, "stars": self.stars,
+                "music_stars": self.music_stars,
+                "directions": DIRECTIONS, "transitions": TRANSITIONS,
+                "modes": MODES, "spark_styles": SPARK_STYLES, "spark_cmodes": SPARK_CMODES,
+                "items": [{"names": [p["effect"] for p in i["layers"]],
+                           "duration": i["duration"],
+                           "transition": i["transition"],
+                           "trans_time": i["trans_time"]}
+                          for i in self.playlist.items],
+                "favorites": [{"name": f["name"], "star": f.get("star", False),
+                               "names": [p["effect"] for p in f["layers"]]}
+                              for f in self.favorites],
+                "themes": dict(
+                    [("Aucun thème", "🎲")]
+                    + ([(FAV, "⭐")] if self.fav_view()[0] else [])
+                    + ([(FAV_MUSIC, "🎵")] if self.music_stars else [])
+                    + [(n, t["icon"]) for n, t in THEMES.items() if t]),
+                "shows": [{"name": sh["name"], "count": len(sh["items"]),
+                           "seconds": sum(i["duration"] for i in sh["items"])}
+                          for sh in self.shows]})
+
+    def lan_url(self):
+        """Adresse du téléphone, relue au plus toutes les 30 secondes."""
+        if time.monotonic() - self.lan[0] > 30:
+            self.lan = (time.monotonic(), lan_ip())
+        return self.lan[1]
+
+    def showing(self):
+        """Ce que le sapin montre en ce moment, malgré les images d'avance :
+        (couleurs pour l'aperçu, numéro dans la liste, position, noms)."""
+        now, box = time.monotonic(), self.coming
+        while len(box) > 1 and box[1][0] <= now:
+            box.popleft()
+        if box:
+            return box[0][1:]
+        return (None, self.playlist.index, None, self.now_names())
+
+    def seen_layers(self):
+        """L'effet que montre le sapin, avec ses réglages : aperçu d'un élément,
+        mode DJ, liste de lecture, ou sinon l'effet qu'on règle."""
+        _, _, spot, names = self.showing()
+        if self.preview and getattr(self.preview, "layers", None):
+            return self.preview.layers
+        if self.dj["on"] and self.djrun.stack:
+            run = self.djrun
+            late = names and names != [run.name] and run.old    # images d'avance
+            return (run.old if late else run.stack).layers
+        if self.playing_list:
+            now = spot[0] if spot else self.playlist.current
+            if now:
+                return now.layers
+        return self.layers
+
+    def rewind(self):
+        """Un réglage change : les images d'avance sont jetées et la liste de
+        lecture revient à l'effet que montre le sapin."""
+        with self.lock:
+            if not self.coming:
+                return
+            pl, (_, index, spot, _) = self.playlist, self.showing()
+            if self.playing_list and spot and 0 <= index < len(pl.items):
+                if pl.current is not spot[0]:
+                    pl.old = None
+                pl.index, pl.current, pl.elapsed = index, spot[0], spot[1]
+            self.coming.clear()
+            self.flush = True
+
+    def mark(self, what, start=None):
+        """Note un événement, pour le bouton « Ça vient de saccader »."""
+        now = time.monotonic()
+        self.trace.append((now, 0 if start is None else (now - start) * 1000, what))
+
+    def stutter(self):
+        """Appui sur « Ça vient de saccader » : garde les 10 dernières secondes."""
+        now, clock = time.monotonic(), time.time()
+        if self.native:
+            try:
+                self.native_events()
+            except Exception:
+                pass
+        try:
+            wifi = self.wifi() if self.wifi else ""
+        except Exception as e:
+            wifi = "Wi-Fi inconnu (%s)" % type(e).__name__
+        found = sorted(e for e in list(self.trace) if 0 <= now - e[0] <= 10)
+        self.hits.append((clock, found, now, wifi, self.preload, list(self.cuts)))
+        del self.hits[:-30]
+
+    def hits_text(self):
+        """Le relevé des saccades, à montrer ou à copier."""
+        if not self.hits:
+            return "Aucune saccade notée pour l'instant."
+        hits, count = list(self.hits), {}
+        for h in hits:
+            for what in {e[2] for e in h[1]}:
+                count[what] = count.get(what, 0) + 1
+        out = ["Dans les 10 s avant l'appui, sur %d appui(s) :" % len(hits)]
+        out += ["  %s : %d fois" % (w, n)
+                for w, n in sorted(count.items(), key=lambda x: -x[1])]
+        if not count:
+            out.append("  rien à signaler dans l'appli")
+        before = None
+        for clock, found, now, wifi, preload, cuts in hits:
+            line = self.hour(clock)
+            if before:
+                line += " (%d s après la précédente)" % (clock - before)
+            before = clock
+            out += ["", line, "  avance %d image(s)%s" % (
+                preload, " · coupé : " + ", ".join(CUT_NAMES[c] for c in cuts)
+                if cuts else "")]
+            if wifi:
+                out.append("  " + wifi)
+            merged = {}
+            for t, ms, what in found:
+                m = merged.setdefault(what, [0, 0.0, 0.0])
+                m[0], m[1], m[2] = m[0] + 1, max(m[1], ms), now - t
+            for what, (n, ms, ago) in merged.items():
+                out.append("  %.1f s avant : %s%s%s" % (
+                    ago, what, " x%d" % n if n > 1 else "",
+                    " (%.0f ms)" % ms if ms >= 1 else ""))
+            if not found:
+                out.append("  rien à signaler dans l'appli")
+        return "\n".join(out)
+
+    def hour(self, t):
+        """Heure du téléphone, avec les secondes."""
+        if isinstance(self.tzoff, (int, float)):
+            return time.strftime("%H:%M:%S", time.gmtime(t - self.tzoff * 60))
+        return time.strftime("%H:%M:%S", time.localtime(t))
+
+    def view(self, known=""):
+        """Aperçu : les couleurs seules (3 octets par LED). Les positions ne
+        partent que si la page ne les a pas encore."""
+        with self.lock:
+            g, colors = self.geo, self.colors
+        if self.spots[0] is not g:
+            self.spots = (g, [(round(x, 3), round(y, 3), round(z, 3))
+                              for x, y, z in zip(g.x, g.y, g.z)])
+            self.spot_id += 1
+        ready = self.showing()[0]
+        if ready is None or len(ready) != 3 * g.n:
+            ready = self.dots(colors[:g.n])
+        out = {"k": self.spot_id, "c": base64.b64encode(ready).decode()}
+        if known != str(self.spot_id):
+            out["p"] = self.spots[1]
+        return out
+
+    @staticmethod
+    def dots(colors):
+        """Couleurs de l'aperçu, 3 octets par LED."""
+        return bytes([int(18 + v * 237) for c in colors for v in c])
 
     def frame(self):
         with self.lock:
-            g = self.geo
-            return [[round(g.x[i], 3), round(g.y[i], 3), round(g.z[i], 3),
-                     "#%02x%02x%02x" % tuple(int(18 + v * 237) for v in c)]
-                    for i, c in enumerate(self.colors[:g.n])]
+            g, colors = self.geo, self.colors
+        if self.spots[0] is not g:
+            self.spots = (g, [(round(x, 3), round(y, 3), round(z, 3))
+                              for x, y, z in zip(g.x, g.y, g.z)])
+        return [[x, y, z, "#%02x%02x%02x" % (
+                    int(18 + r * 237), int(18 + v * 237), int(18 + b * 237))]
+                for (x, y, z), (r, v, b) in zip(self.spots[1], colors)]
 
     def edit(self):
         """On modifie un effet : on quitte la liste de lecture."""
@@ -4997,7 +8637,900 @@ class Engine:
         demo.start()
         self.preview, self.previewing = demo, i
 
+    # -- spectacle gardé dans la mémoire des guirlandes
+    def film_fps(self):
+        """Images par seconde d'un film : la même cadence que le direct, ou celle
+        que les guirlandes ont vraiment gardée si elles l'ont arrondie."""
+        asked, kept = self.film_rate
+        return kept if kept and asked == self.fps else self.fps
+
+    def film_learn(self, uid):
+        """Relit la cadence gardée par les guirlandes ; vrai si elle a changé."""
+        now = self.film_fps()
+        for d in self.film_devices():
+            for m in d.films()[0]:
+                kept = float(m.get("fps") or 0)
+                if (str(m.get("unique_id", "")).lower() == uid.lower()
+                        and 5 <= kept <= 60 and abs(kept - now) > .05):
+                    self.film_rate = [self.fps, kept]
+                    return True
+        return False
+
+    def film_timing(self, f):
+        """Vraies durées d'un effet du spectacle : (boucle, temps joué, vitesse à
+        appliquer, tours exacts ou non). Un effet qui se construit fait toujours des
+        tours entiers, au plus près des durées choisies ; sa vitesse bouge à peine
+        pour tomber sur une seconde pile, car la guirlande compte en secondes."""
+        for p in f["layers"]:
+            tour = cycle_seconds(p["effect"], p) / max(.1, p["speed"])
+            if 0 < tour <= 90:
+                laps = max(1, math.ceil(5 / tour), round(f["play"] / tour))
+                play = max(5, round(laps * tour))
+                real = play / laps
+                turns = max(1, math.ceil(2 / real), round(f["loop"] / real))
+                return min(laps, turns) * real, play, tour / real, True
+        return f["loop"], f["play"], 1, False
+
+    def film_places(self, stage=None):
+        """Films à garder : un par effet, plus un par transition."""
+        stage = self.stage if stage is None else stage
+        return len(stage) + (sum(f["trans"] != "Aucune" for f in stage)
+                             if len(stage) > 1 else 0)
+
+    def film_hard(self):
+        """Nombre de films que les guirlandes acceptent (mesuré ou constaté)."""
+        known = [self.film_limits[k] for k in ("films", "list")
+                 if self.film_limits.get(k)]
+        return min(known) if known else FILM_CEIL
+
+    def film_slots(self):
+        """Nombre de films permis : la vraie limite, ou celle choisie."""
+        return max(1, min(self.film_hard(), self.film_cap["films"]))
+
+    def film_room(self, total=None):
+        """Images permises en mémoire (0 = inconnu)."""
+        total = self.film_total if total is None else total
+        real = self.film_limits.get("images")
+        return (min(total, real) if real and total else total or real or 0) \
+            * self.film_cap["memory"] // 100
+
+    def film_sums(self, stage, times=None):
+        """(secondes de mémoire, secondes jouées) du spectacle."""
+        times = times or [self.film_timing(f) for f in stage]
+        used, tot, many = 0, 0, len(stage) > 1
+        for i, (f, t) in enumerate(zip(stage, times)):
+            used, tot = used + t[0], tot + t[1]
+            if many and f["trans"] != "Aucune":
+                used += f["trans_time"] + .5
+                tot += f["trans_time"]
+        return used, tot
+
+    def film_view(self):
+        """Ce que l'écran montre du spectacle."""
+        times = [self.film_timing(f) for f in self.stage]
+        used, tot = self.film_sums(self.stage, times)
+        return dict(
+            self.film, recorded=self.recorded, stage=[
+                [f["name"], f["loop"], f["play"], f["trans"], f["trans_time"],
+                 round(t[0], 1), round(t[1], 1)]
+                for f, t in zip(self.stage, times)],
+            total=self.film_total, fps=self.film_fps(),
+            used=round(used, 1), plays=round(tot), places=self.film_places(),
+            slots=self.film_slots(), hard=self.film_hard(),
+            known=self.film_hard() < FILM_CEIL, cap=self.film_cap,
+            timer=self.film_timer,
+            stages=[[x["name"], len(x["items"]), x["items"] == self.stage]
+                    for x in self.stages],
+            room=self.film_room(), full=self.film_limits.get("images") or
+            self.film_total)
+
+    def film_action(self, kind, a):
+        """Demandes « film_… » ; celles qui parlent aux guirlandes sont longues."""
+        jobs = {"film_look": self.film_look,
+                "film_wipe": self.film_wipe,
+                "film_play": self.film_play,
+                "film_stop": self.film_stop,
+                "film_test": lambda: self.film_test(
+                    max(2, min(120, int(a.get("seconds", 10))))),
+                "film_peek": self.film_peek,
+                "film_random": lambda: self.film_random(
+                    max(2, min(60, int(a.get("loop", 12)))),
+                    max(1, min(600, int(a.get("minutes", 30)))) * 60,
+                    str(a.get("trans", "Aucune")),
+                    max(0, min(FILM_CEIL, int(a.get("number") or 0)))),
+                "film_measure": self.film_measure,
+                "film_keep": self.film_keep,
+                "film_timer": lambda: self.film_clock(
+                    bool(a.get("on")), str(a.get("start")), str(a.get("end"))),
+                "film_save": lambda: self.film_save(bool(a.get("wipe")))}
+        if kind == "film_peek" and (self.film_total or not self.active()):
+            return
+        if kind in jobs:
+            with self.lock:
+                if self.film["busy"]:
+                    return
+                self.film.update(busy=True, step="", pct=0, error="", ask="",
+                                 kind=kind, kept=0)
+            threading.Thread(target=self.film_job, args=(jobs[kind],),
+                             daemon=True).start()
+            return
+        with self.lock:
+            if kind == "film_cap":
+                if a["key"] == "films":
+                    self.film_cap["films"] = max(1, min(FILM_CEIL, int(a["value"])))
+                elif a["key"] == "memory":
+                    self.film_cap["memory"] = max(10, min(100, int(a["value"])))
+            elif kind == "film_forget":
+                self.film_limits = {}
+                self.film_cap = {"films": FILM_MAX, "memory": 100}
+            elif kind == "film_add" and len(self.stage) < self.film_slots():
+                if a.get("i") is not None:
+                    f = self.favorites[int(a["i"])]
+                    name, layers = f["name"], f["layers"]
+                else:
+                    layers = (self.playlist.current.layers
+                              if self.playing_list and self.playlist.current
+                              else self.layers)
+                    name = " + ".join(p["effect"] for p in layers)
+                self.stage.append({"name": name[:40], "loop": 6, "play": 60,
+                                   "trans": "Aucune", "trans_time": 2,
+                                   "layers": [copy_params(p) for p in layers]})
+            elif kind == "film_set":
+                f = self.stage[int(a["i"])]
+                if a["key"] == "loop":
+                    f["loop"] = max(2, min(60, int(a["value"])))
+                elif a["key"] == "play":
+                    f["play"] = max(5, min(7200, int(a["value"])))
+                elif a["key"] == "name" and str(a["value"]).strip():
+                    f["name"] = str(a["value"]).strip()[:40]
+                elif a["key"] == "trans" and a["value"] in TRANSITIONS:
+                    f["trans"] = a["value"]
+                elif a["key"] == "trans_time":
+                    f["trans_time"] = max(1, min(10, int(a["value"])))
+            elif kind == "film_trans" and self.stage:
+                for f in self.stage[1:]:    # la transition du premier, partout
+                    f["trans"] = self.stage[0]["trans"]
+                    f["trans_time"] = self.stage[0]["trans_time"]
+            elif kind == "film_keepas" and self.stage:
+                name = str(a.get("name") or "").strip()[:40]
+                n = len(self.stages) + 1
+                while not name or (not a.get("name") and any(
+                        x["name"] == name for x in self.stages)):
+                    name, n = "Spectacle %d" % n, n + 1
+                new = {"name": name, "items": copy.deepcopy(self.stage)}
+                same = [i for i, x in enumerate(self.stages) if x["name"] == name]
+                if same:                    # même nom : il est remplacé
+                    self.stages[same[0]] = new
+                elif len(self.stages) < STAGES_MAX:
+                    self.stages.append(new)
+            elif kind == "film_open":
+                self.stage = copy.deepcopy(self.stages[int(a["i"])]["items"])
+            elif kind == "film_drop":
+                del self.stages[int(a["i"])]
+            elif kind == "film_all":
+                for f in self.stage:
+                    f["loop"] = max(2, min(60, int(a.get("loop", 12))))
+                    f["play"] = max(5, min(7200, int(a.get("play", 60))))
+                    if a.get("trans") in TRANSITIONS:
+                        f["trans"] = a["trans"]
+            elif kind == "film_del":
+                del self.stage[int(a["i"])]
+            elif kind == "film_up" and 0 < int(a["i"]) < len(self.stage):
+                i = int(a["i"])
+                self.stage[i - 1:i + 1] = [self.stage[i], self.stage[i - 1]]
+        self.save_soon()
+
+    def film_job(self, work):
+        thread_priority(0)
+        try:
+            work()
+        except Exception as e:
+            text = str(e) or type(e).__name__
+            if isinstance(e, urllib.error.HTTPError):
+                text = "refus de la guirlande, HTTP %d" % e.code
+            elif isinstance(e, OSError):
+                text = "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie."
+            self.film["error"] = text
+            self.log("Film : %s" % text.replace("\n", " "))
+        finally:
+            self.film["busy"] = False
+            self.save_soon()
+
+    def film_devices(self):
+        with self.lock:
+            out = [self.devices[ip] for ip in self.active()]
+        if not out:
+            raise FilmError("Connecte d'abord une guirlande.")
+        return out
+
+    def film_peek(self):
+        """Première visite : lit la place des guirlandes, sans message d'erreur."""
+        try:
+            self.film_look()
+        except Exception:
+            pass
+
+    def film_fill(self, favs, loop, longest, trans, want, room):
+        """Remplit un spectacle avec les effets qui tiennent ; rend aussi ce qui
+        a empêché d'en mettre plus : « films », « memoire » ou « duree »."""
+        kinds = [t for t in TRANSITIONS if t != "Aucune"]
+        slots = self.film_slots()
+        stage, used, least, places, stops = [], 0, 0, 0, collections.Counter()
+        for f in favs:
+            if len(stage) >= want:
+                break
+            kind = (random.choice(kinds) if trans == "Au hasard" else
+                    trans if trans in kinds else "Aucune")
+            e = {"name": f["name"][:40], "layers": f["layers"], "loop": loop,
+                 "play": loop, "trans": kind, "trans_time": 2}
+            size, play, _, _ = self.film_timing(e)
+            # joué plus longtemps, l'effet peut avoir une boucle de plusieurs tours
+            size = max(size, self.film_timing(dict(e, play=60 * loop))[0])
+            join = kind != "Aucune"
+            size += 2.5 * join
+            play_all = play + 2 * join
+            # deux films pour un effet et sa transition, sauf s'il reste seul
+            place = 1 + join
+            stop = ("films" if places + place > slots and (stage or slots < 1) else
+                    "memoire" if used + size > room else
+                    "duree" if least + play_all > longest else "")
+            if stop:
+                stops[stop] += 1
+                if stop == "films":
+                    break
+                continue
+            used, least, places = used + size, least + play_all, places + place
+            stage.append(dict(e, least=play))
+        stop = ("" if len(stage) >= want or not stops else
+                "films" if stops["films"] else stops.most_common(1)[0][0])
+        return stage, stop
+
+    def film_random(self, loop, longest, trans, number=0):
+        """Spectacle au hasard avec mes effets enregistrés : dans la mémoire des
+        guirlandes, dans les places libres et sans dépasser la durée choisie.
+        number : effets voulus (0 = le plus possible) ; si tout ne tient pas, les
+        boucles sont raccourcies."""
+        if not self.film_total:
+            self.film_peek()
+        with self.lock:
+            favs = [f for f in self.favorites
+                    if EFFECTS[f["layers"][0]["effect"]][2] != MUSIC
+                    and f["layers"][0]["effect"] != "Compte à rebours"]
+            favs = [dict(f, layers=[copy_params(p) for p in f["layers"]])
+                    for f in favs]
+        if not favs:
+            raise FilmError("garde d'abord des effets avec 💾, en haut. "
+                            "Les effets musicaux ne comptent pas")
+        random.shuffle(favs)
+        room = (self.film_room() or 992) / self.film_fps() * .97   # petite marge
+        want = min(number or len(favs), len(favs))
+        low, size, best = 2, loop, None
+        while True:
+            stage, stop = self.film_fill(favs, size, longest, trans, want, room)
+            if best is None or len(stage) > len(best[0]):
+                best = stage, stop, size
+            if not number or not stop or stop == "films" or size <= low:
+                break
+            size = max(low, int(size * .85))
+        stage, stop, size = best
+        if not stage:
+            raise FilmError("aucun effet ne tient dans cette durée ou cette mémoire")
+        # le temps est partagé ; ceux qui ont un long tour passent d'abord
+        left = longest - (sum(e["trans"] != "Aucune" for e in stage) * 2
+                          if len(stage) > 1 else 0)
+        for q, e in enumerate(sorted(stage, key=lambda e: -e["least"])):
+            share = left / (len(stage) - q)
+            e["play"] = max(5, min(7200, int(share)))
+            play = self.film_timing(e)[1]
+            while play > share and e["play"] > e["least"]:
+                e["play"] = max(e["least"],
+                                e["play"] - max(1, e["least"] // 4))
+                play = self.film_timing(e)[1]
+            e["play"] = play
+            left -= play
+        main = [e["layers"][0]["effect"] for e in stage]
+        for i in range(1, len(stage)):          # jamais deux fois le même à la suite
+            if main[i] == main[i - 1]:
+                for j in range(i + 1, len(stage)):
+                    if main[j] != main[i]:
+                        stage[i], stage[j] = stage[j], stage[i]
+                        main[i], main[j] = main[j], main[i]
+                        break
+        for e in stage:
+            del e["least"]
+        with self.lock:
+            self.stage = stage
+        text = ["Spectacle au hasard prêt (%d sur %d effets enregistrés)."
+                % (len(stage), len(favs))]
+        if number > len(favs):
+            text.append("Tu en voulais %d, il faut enregistrer plus d'effets." % number)
+        if size < loop:
+            text.append("Boucles raccourcies à %d s pour en faire tenir plus." % size)
+        text += {"films": ["Ce qui bloque : le nombre de films."],
+                 "memoire": ["Ce qui bloque : la mémoire. Des boucles plus courtes "
+                             "en feraient tenir plus."],
+                 "duree": ["Ce qui bloque : la durée maximum."]}.get(stop, [])
+        if stop == "films" and any(e["trans"] != "Aucune" for e in stage):
+            text.append("Sans transitions, il en tiendrait plus.")
+        text.append("Vérifie la liste, puis enregistre-la dans le sapin.")
+        self.film.update(step="\n".join(text), pct=100)
+
+    def film_look(self):
+        """Lit la place libre et les films présents dans chaque guirlande."""
+        memory = []
+        for d in self.film_devices():
+            films, free, total = d.films()
+            try:
+                sync = (d.call("led/movie/config").get("sync") or {}).get("mode", "")
+            except Exception:
+                sync = ""
+            memory.append({
+                "ip": d.ip, "free": free, "total": total, "sync": sync,
+                "films": [[str(m.get("name", "?"))[:30], m.get("frames_number", 0),
+                           m.get("fps", 0), m.get("unique_id") in self.film_ids]
+                          for m in films]})
+        self.film["memory"] = memory
+        self.film_total = min(m["total"] for m in memory)
+        return memory
+
+    def film_quiet(self):
+        """Arrête le direct : la guirlande reçoit mieux un film sans rien jouer."""
+        self.live = False
+        self.recorded = True
+        self.drop_frames()
+        for d in self.film_devices():
+            d.order("led/mode", {"mode": "off"})
+
+    def film_each(self, work):
+        """Le même ordre à toutes les guirlandes, au même moment."""
+        devices, errors = self.film_devices(), []
+        gate = threading.Barrier(len(devices))
+
+        def one(d):
+            try:
+                gate.wait(5)
+                work(d)
+            except Exception as e:
+                errors.append(e)
+        threads = [threading.Thread(target=one, args=(d,)) for d in devices]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+
+    def film_draw(self, layers, seconds, start, share, exact=None, spare=0):
+        """Calcule une boucle ; rend, pour chaque guirlande, ses images.
+        exact : l'effet part de son début et finit son tour. False : effet sans fin,
+        coupé au meilleur raccord un peu avant ou après (spare : images en plus
+        permises). None : jamais plus long que demandé."""
+        fps, devices = self.film_fps(), self.film_devices()
+        with self.lock:
+            geo, light = self.geo, self.bright / 100
+        power, count = 1 + self.vivid / 50, max(4, round(seconds * fps))
+        blend = max(1, min(int(fps), count // 3))
+        low, high = int(count * .85), count
+        if exact:
+            low, blend = count, max(1, min(int(fps * .8), count // 5))
+        elif exact is False:
+            low = int(count * .8)
+            high = count + max(0, min(int(count * .15), int(spare)))
+        stack = Stack([copy_params(p) for p in layers])
+        for _ in range(0 if exact else int(3 * fps)):   # l'effet a le temps de s'installer
+            stack.frame(geo, 1 / fps)
+            time.sleep(.001)
+        whole = []
+        for k in range(high + blend + 1):
+            colors = vivid(stack.frame(geo, 1 / fps), light, power)
+            out, at = b"", 0
+            for d in devices:
+                out += d.pack(colors[at:at + d.n])
+                at += d.n
+            whole.append(out)
+            self.film["pct"] = int(start + share * k / (high + blend))
+            time.sleep(.001)
+        loop, parts, at = loop_frames(whole, low, high, blend), [], 0
+        for d in devices:
+            size = d.n * d.bpl
+            parts.append((d, [f[at:at + size] for f in loop]))
+            at += size
+        return parts
+
+    def film_mix(self, before, after, kind, steps):
+        """Images mélangées, pour chaque guirlande. steps : (image d'avant, image
+        d'après, avancement de 0 à 1)."""
+        with self.lock:
+            geo = self.geo
+
+        def colors(parts, i):
+            out = []
+            for d, frames in parts:
+                b, w = frames[i % len(frames)], d.bpl
+                out += [(b[j - 3] / 255, b[j - 2] / 255, b[j - 1] / 255)
+                        for j in range(w, len(b) + 1, w)]
+            return out
+        films = [(d, []) for d, _ in after]
+        for i, j, k in steps:
+            mixed, at = transition(kind, colors(before, i), colors(after, j), k, geo), 0
+            for d, frames in films:
+                frames.append(d.pack([[min(1, max(0, v) + .001) for v in c]
+                                      for c in mixed[at:at + d.n]]))
+                at += d.n
+            time.sleep(.001)
+        return films
+
+    def film_join(self, before, after, f):
+        """Film de transition : la suite d'un effet se change en l'effet
+        suivant, qui arrive juste à sa première image. Une demi-seconde du
+        suivant est ajoutée, au cas où la guirlande passe la main en retard."""
+        fps = self.film_fps()
+        count, start = max(2, int(f["trans_time"] * fps)), round(f["play"] * fps)
+        films = self.film_mix(before, after, f["trans"], [
+            (start + i, i - count, (i + 1) / (count + 1)) for i in range(count)])
+        for (_, frames), (_, loop) in zip(films, after):
+            frames += [loop[i % len(loop)] for i in range(max(1, int(fps / 2)))]
+        return films
+
+    def film_launch(self):
+        """Lance le spectacle gardé, sur toutes les guirlandes à la fois."""
+        if self.film_one:
+            for d in self.film_devices():
+                d.choose_film(self.film_one)
+        mode = "movie" if self.film_one else "playlist"
+        self.film_each(lambda d: d.order("led/mode", {"mode": mode}))
+
+    def film_put(self, d, name, uid, frames, fps, progress=lambda x: None):
+        """Envoie un film, avec un deuxième essai si ça échoue : une petite coupure
+        du Wi-Fi ne doit pas passer pour une limite de la guirlande."""
+        for last in (False, True):
+            try:
+                d.put_film(name, uid, frames, fps, progress)
+                return
+            except (FilmError, OSError, http.client.HTTPException) as e:
+                time.sleep(1)
+                try:
+                    here = d.films()[0]
+                except Exception:       # vraiment injoignable
+                    if last:
+                        raise e
+                    continue
+                if any(str(m.get("unique_id", "")).lower() == uid.lower()
+                       for m in here):
+                    return              # il était passé, seule la réponse manquait
+                if last:
+                    if isinstance(e, (FilmError, urllib.error.HTTPError)):
+                        raise e
+                    raise FilmError("la guirlande a coupé l'envoi")
+
+    def film_send(self, parts, name, start, share):
+        """Envoie une boucle à chaque guirlande ; rend son identifiant."""
+        uid, fps = str(uuid.uuid4()).upper(), self.film_fps()
+        self.film_ids = (self.film_ids + [uid])[-200:]
+        for i, (d, frames) in enumerate(parts):
+            def progress(x, i=i):
+                self.film["pct"] = int(start + share * (i + x) / len(parts))
+            self.film_put(d, name, uid, frames, fps, progress)
+        return uid
+
+    def film_test(self, seconds):
+        """Essai : ajoute une boucle de l'effet en cours et la joue."""
+        with self.lock:
+            layers = [copy_params(p) for p in (
+                self.playlist.current.layers
+                if self.playing_list and self.playlist.current else self.layers)]
+        was = self.live
+        self.film_look()
+        self.film["step"] = "Calcul de la boucle"
+        parts = self.film_draw(layers, seconds, 0, 40)
+        self.film["step"] = "Envoi dans les guirlandes"
+        try:
+            self.film_quiet()
+            uid = self.film_send(parts, "Test %d s" % seconds, 40, 55)
+            self.film_learn(uid)
+            self.film_each(lambda d: d.play_film(uid))
+        except Exception:
+            try:
+                self.film_look()
+            except Exception:
+                pass
+            self.recorded = False
+            if was:
+                self.set_live(True)
+            raise
+        self.film_look()
+        self.film.update(step="La boucle est passée, le sapin la joue tout seul.",
+                         pct=100)
+
+    def film_stop(self):
+        """Éteint le sapin ; le spectacle reste dans la mémoire."""
+        self.film_quiet()
+        for d in self.film_devices():
+            d.previous_mode = "off"
+        self.recorded = False
+        self.film.update(step="Le spectacle est arrêté, il reste dans la mémoire.",
+                         pct=100)
+
+    def film_wipe(self):
+        """Efface tous les films des guirlandes."""
+        was = self.live
+        self.film_quiet()
+        for d in self.film_devices():
+            d.forget_films()
+            d.previous_mode = "off"
+        self.film_ids, self.film_part, self.film_one = [], [], ""
+        self.film_look()
+        self.recorded = False
+        if was:
+            self.set_live(True)
+        self.film.update(step="La mémoire des guirlandes est vide.", pct=100)
+
+    def film_accepts(self, d, entries):
+        """La guirlande prend-elle cette liste de lecture, en entier ?"""
+        try:                    # elle ne remplace pas toujours une liste existante
+            d.order("playlist", method="DELETE")
+        except (FilmError, urllib.error.HTTPError):
+            pass
+        try:
+            d.order("playlist", {"entries": entries})
+        except (FilmError, urllib.error.HTTPError) as e:
+            self.film_said = ("HTTP %d" % e.code if isinstance(
+                e, urllib.error.HTTPError) else str(e))
+            return False
+        try:
+            kept = d.order("playlist").get("entries")
+        except (FilmError, urllib.error.HTTPError):
+            return True
+        if kept is not None and len(kept) < len(entries):
+            self.film_said = "%d relus sur %d" % (len(kept), len(entries))
+            return False
+        return True
+
+    def film_longest(self, d, entries):
+        """Plus longue liste de lecture acceptée ; la laisse en place."""
+        self.film_said = ""
+        for size in range(len(entries), 0, -1):
+            if self.film_accepts(d, entries[:size]):
+                return size
+        return 0
+
+    def film_gauge(self, d, start, share):
+        """Mesure une guirlande : films joués à la suite, puis poids."""
+        refused = (FilmError, urllib.error.HTTPError)
+        dim_bytes = bytes(v // 5 for v in range(256))
+        frames = [os.urandom(d.n * d.bpl).translate(dim_bytes) for _ in range(8)]
+
+        def put(size):
+            uid = str(uuid.uuid4()).upper()
+            self.film_put(d, "Mesure", uid, [frames[i % 8] for i in range(size)], 14)
+            return uid
+
+        def show(text, part):
+            self.film.update(step=text, pct=int(start + share * part))
+        # 1. la liste de lecture, avec peu de films : mémoire presque vide
+        d.forget_films()
+        told = d.films()[2]
+        ids, why, listed, goal = [], "", 0, 20
+        while True:
+            while len(ids) < goal and not why:
+                show("Films joués à la suite : essai avec %d" % (len(ids) + 1),
+                     .5 * min(1, len(ids) / 40))
+                try:
+                    ids.append(put(4))
+                except refused as e:
+                    why = ("HTTP %d" % e.code
+                           if isinstance(e, urllib.error.HTTPError) else str(e))
+            if not ids:
+                raise FilmError("la guirlande refuse même un tout petit film")
+            # une vraie durée : la liste a la même longueur que pour un spectacle
+            listed = self.film_longest(d, [{"unique_id": u, "duration": 1800}
+                                           for u in ids])
+            if listed < len(ids) or why or goal >= FILM_CEIL:
+                break
+            goal += 20
+        films = len(ids)
+        note = "%d films gardés%s, %d joués à la suite" % (
+            films, " (%s)" % why if why else "", listed)
+        if listed < films and self.film_said:
+            note += " (%s)" % self.film_said
+        plays = False
+        try:
+            if listed:
+                d.order("led/mode", {"mode": "playlist"})
+                time.sleep(1)
+                plays = d.order("led/mode").get("mode") == "playlist"
+        except refused:
+            pass
+        # 2. de gros films, puis de plus en plus petits, jusqu'à remplir
+        d.forget_films()
+        most = films if why else FILM_CEIL
+        size, count = max(8, math.ceil((told or 3000) / max(2, min(8, most // 2)))), 0
+        got, tried = 0, set()
+        while size >= 4 and count < most and got < (told or 20000) * 1.5:
+            show("Poids des images : %d passées" % got,
+                 .55 + .4 * min(1, got / (told or 3000)))
+            try:
+                put(size)
+                got, count = got + size, count + 1
+            except refused:
+                free = d.films()[1]
+                tried.add(size)
+                size = (free if 4 <= free < size and free not in tried
+                        else size // 2)
+        got = min(got, sum(int(m.get("frames_number", 0)) for m in d.films()[0])
+                  or got)
+        d.forget_films()
+        self.log("Mesure %s : %s, %d images sur %d annoncées%s." % (
+            d.ip, note, got, told, "" if plays else ", lecture non confirmée"))
+        return {"ip": d.ip, "films": films if why else 0, "list": listed,
+                "images": told if count >= most and size > 8 and got < told
+                else got}
+
+    def film_measure(self):
+        """Cherche les vraies limites des guirlandes. Efface toute leur mémoire."""
+        was, devices, out = self.live, self.film_devices(), []
+        self.film_look()
+        self.film_quiet()
+        try:
+            for i, d in enumerate(devices):
+                out.append(self.film_gauge(d, 100 * i / len(devices),
+                                           100 / len(devices)))
+        finally:
+            self.film_ids, self.film_part, self.recorded = [], [], False
+            self.film_one = ""
+            for d in devices:
+                d.previous_mode = "off"
+                try:
+                    d.forget_films()
+                except Exception:
+                    pass
+            if was:
+                self.set_live(True)
+        self.film_look()
+        self.film_limits = {
+            "films": min((x["films"] for x in out if x["films"]), default=0),
+            "list": min(x["list"] for x in out),
+            "images": min(x["images"] for x in out)}
+        self.film_cap["films"] = self.film_hard()
+        self.film.update(step="Mesure terminée. Le spectacle est à renvoyer dans "
+                         "le sapin.", pct=100)
+
+    def film_reason(self, need):
+        """Pourquoi un film est refusé : trop de films, ou plus de place ?"""
+        text = []
+        # un film minuscule passe-t-il encore ? Oui : c'est le poids qui bloque
+        d, films, free = min(((d,) + d.films()[:2] for d in self.film_devices()),
+                             key=lambda x: len(x[1]))
+        uid = str(uuid.uuid4()).upper()
+        try:
+            self.film_put(d, "Essai", uid, [bytes(d.n * d.bpl)] * 4, 14)
+            heavy = True
+            self.film_ids.append(uid)
+        except (FilmError, urllib.error.HTTPError):
+            heavy = False
+        if heavy:
+            full = sum(int(m.get("frames_number", 0)) for m in films)
+            if free >= need:        # moins de place réelle qu'annoncé
+                self.film_limits["images"] = full
+            text += ["La mémoire est pleine : un petit film passe encore, "
+                     "c'est le poids qui bloque."]
+        elif films:
+            self.film_limits["films"] = len(films)
+            text += ["Même un tout petit film est refusé : c'est le nombre de "
+                     "films qui bloque.",
+                     "L'appli retient %d films maximum." % len(films)]
+        return text
+
+    def film_failed(self, e, entries, places, need, listing):
+        """Explique un envoi raté et retient la limite rencontrée."""
+        text = []
+        if not listing:
+            text.append("%d films sur %d sont passés." % (len(entries), places))
+        if isinstance(e, urllib.error.HTTPError):
+            text.append("refus de la guirlande, HTTP %d" % e.code)
+        elif isinstance(e, (OSError, http.client.HTTPException)):
+            text.append("Le Wi-Fi a coupé ou la guirlande ne répond plus : "
+                        "réessaie.")
+        elif str(e):
+            text.append(str(e))
+        if (not listing and isinstance(e, (FilmError, urllib.error.HTTPError))):
+            try:
+                text += self.film_reason(need)
+            except Exception:
+                pass                    # la guirlande ne répond plus
+        # une transition vers un effet absent ne sert à rien
+        while entries and entries[-1].get("join"):
+            entries.pop()
+        self.film_part = [{k: v for k, v in x.items() if k != "join"}
+                          for x in entries]
+        self.film["kept"] = len(self.film_part)
+        return "\n".join(text)
+
+    def film_keep(self):
+        """Joue la partie du spectacle qui est passée."""
+        entries, devices = self.film_part, self.film_devices()
+        if not entries:
+            raise FilmError("aucun spectacle dans les guirlandes")
+        self.film_quiet()
+        good = min(self.film_longest(d, entries) for d in devices)
+        if not good:
+            raise FilmError("la guirlande refuse la liste de lecture")
+        for d in devices:
+            if len(entries) != good and not self.film_accepts(d, entries[:good]):
+                raise FilmError("la guirlande refuse la liste de lecture")
+        self.film_one = ""
+        self.film_launch()
+        self.film_started()
+        self.film.update(step="Le spectacle joue avec les films passés, tu peux "
+                         "fermer l'appli.", pct=100)
+
+    def film_save(self, wipe, again=False, was=None):
+        """Enregistre le spectacle dans les guirlandes puis le lance."""
+        with self.lock:
+            stage = [dict(f, layers=[copy_params(p) for p in f["layers"]])
+                     for f in self.stage]
+        if not stage:
+            raise FilmError("Ajoute d'abord un effet au spectacle.")
+        fps, many = self.film_fps(), len(stage) > 1
+        for f in stage:
+            f["loop"], f["play"], pace, f["exact"] = self.film_timing(f)
+            for p in f["layers"]:
+                p["speed"] *= pace
+        joins = [many and f["trans"] != "Aucune" for f in stage]
+        places, slots = self.film_places(stage), self.film_slots()
+        if places > slots:
+            raise FilmError("%d films demandés, la limite est %d : enlève un effet "
+                            "ou une transition" % (places, slots))
+        times = [(f["loop"], f["play"]) for f in stage]
+        need = sum(max(4, f["loop"] * fps) for f in stage) + (
+            self.film_sums(stage, times)[0] - sum(f["loop"] for f in stage)) * fps
+        memory = self.film_look()
+        mine = any(f[3] for m in memory for f in m["films"])
+        others = max(sum(not f[3] for f in m["films"]) for m in memory)
+        total = min(m["total"] for m in memory)
+        room = self.film_room(total)
+        free = min(m["free"] for m in memory) - max(0, total - room)
+        full = (need > free
+                or max(len(m["films"]) for m in memory) + places > slots)
+        if room and need > room:
+            raise FilmError("les boucles font %d s, les guirlandes en gardent %d s"
+                            % (math.ceil(need / fps), room // fps))
+        clear = mine or full        # la guirlande ne sait effacer que tout à la fois
+        if clear and others and not wipe:
+            self.film["ask"] = str(others)
+            return
+        spare = (room if clear else free) - need - len(stage)
+        was, share = self.live if was is None else was, 100 / len(stage)
+        entries, drawn, films, asked, listing = [], [], [], 0, False
+        try:
+            for i, f in enumerate(stage):
+                self.film["step"] = "Calcul des boucles"
+                drawn.append(self.film_draw(
+                    f["layers"], f["loop"], i * share * .4, share * .4,
+                    f["exact"], spare))
+                spare += f["loop"] * fps - len(drawn[i][0][1])
+            for i, f in enumerate(stage):
+                films.append(("Sapin %02d" % (i + 1), drawn[i], f["play"], False))
+                if joins[i]:
+                    films.append(("Passage %02d" % (i + 1), self.film_join(
+                        drawn[i], drawn[(i + 1) % len(drawn)], f),
+                        f["trans_time"], True))
+            del drawn
+            self.film_quiet()
+            if clear:
+                for d in self.film_devices():
+                    d.forget_films()
+                self.film_ids = []
+            redo, places = False, len(films)
+            weight, sent = sum(len(x[1][0][1]) for x in films), 0
+            for i, (name, parts, play, join) in enumerate(films):
+                self.film["step"] = "Envoi du film %d sur %d" % (i + 1, places)
+                asked = len(parts[0][1])
+                uid = self.film_send(parts, name, 40 + 55 * sent / weight,
+                                     55 * asked / weight)
+                sent += asked
+                if not i and not again and self.film_learn(uid):
+                    redo = True         # cadence arrondie : on recalcule tout
+                    break
+                films[i] = (name, [(None, parts[0][1][:0])], play, join)
+                entries.append({"unique_id": uid, "duration": play, "join": join})
+            if not redo:
+                listing, self.film_one = True, ""
+                self.film["step"] = "Liste de lecture"
+                wanted = [{k: x[k] for k in ("unique_id", "duration")}
+                          for x in entries]
+                good = min(self.film_longest(d, wanted)
+                           for d in self.film_devices())
+                if good < len(wanted):
+                    if good:
+                        self.film_limits["list"] = good
+                    del entries[good:]
+                    raise FilmError(
+                        "Les %d films sont passés, mais la guirlande n'en joue que "
+                        "%d à la suite." % (len(wanted), good))
+                self.film_launch()
+        except Exception as e:
+            try:
+                self.film_look()
+            except Exception:
+                pass
+            self.recorded = False
+            if was:
+                self.set_live(True)
+            if not isinstance(e, (FilmError, OSError, http.client.HTTPException)):
+                raise
+            raise FilmError(self.film_failed(e, entries, places, asked, listing))
+        if redo:
+            self.film_save(wipe or clear, True, was)
+            return
+        self.film_started()
+        self.film_look()
+        self.film.update(step="Le spectacle est dans le sapin, tu peux fermer l'appli.",
+                         pct=100)
+
+    def film_clock(self, on, start, end):
+        """Règle la minuterie des guirlandes : une heure d'allumage et une heure
+        d'extinction, les mêmes tous les jours, même quand l'appli est fermée."""
+        if not (clock(start) and clock(end)) or start == end:
+            raise FilmError("choisis deux heures différentes")
+        self.film_timer = {"on": on, "start": start, "end": end}
+        self.film_wake()
+        self.film.update(pct=100, step="La minuterie est réglée dans le sapin."
+                         if on else "La minuterie du sapin est arrêtée.")
+
+    def film_wake(self):
+        """Envoie la minuterie et l'heure du téléphone aux guirlandes."""
+        t = self.film_timer
+        at = [int(x[:2]) * 3600 + int(x[3:]) * 60 if t["on"] else -1
+              for x in (t["start"], t["end"])]
+        now = (time.time() - self.tzoff * 60 if isinstance(self.tzoff, (int, float))
+               else time.time() - time.timezone) % 86400
+        for d in self.film_devices():
+            d.order("timer", {"time_now": int(now), "time_on": at[0],
+                              "time_off": at[1]})
+            kept = d.order("timer")
+            if (kept.get("time_on"), kept.get("time_off")) != tuple(at):
+                raise FilmError("la guirlande n'a pas gardé la minuterie")
+
+    def film_started(self):
+        self.live, self.dark, self.recorded = False, False, True
+        for d in self.film_devices():
+            d.previous_mode = "movie" if self.film_one else "playlist"
+
+    def film_play(self):
+        """Relance le spectacle déjà gardé par les guirlandes."""
+        for d in self.film_devices():
+            if not (any(str(m.get("unique_id", "")).lower() == self.film_one.lower()
+                        for m in d.films()[0]) if self.film_one
+                    else d.order("playlist").get("entries")):
+                raise FilmError("aucun spectacle dans les guirlandes")
+        self.live = False
+        self.recorded = True
+        self.drop_frames()
+        self.film_launch()
+        self.film_started()
+        self.film.update(step="Le spectacle joue, tu peux fermer l'appli.", pct=100)
+
     def action(self, a):
+        kind = a["do"]
+        if kind.startswith("film_"):
+            return self.film_action(kind, a)
+        if kind == "stutter":
+            return self.stutter()
+        if kind == "hits_clear":
+            self.hits.clear()
+            return
+        if kind == "spark_step" and not int(a.get("delta", 0)):
+            self.mark("notification")
+        elif kind not in QUIET:
+            self.rewind()
+            try:
+                return self.act(a)
+            finally:
+                self.flush = self.flush or self.preload > 2
+        return self.act(a)
+
+    def act(self, a):
         kind = a["do"]
         if kind in ("list_next", "list_prev", "mood") and self.dark:
             self.wake()                 # un effet est demandé : on rallume
@@ -5042,6 +9575,7 @@ class Engine:
                 harm = name not in KEEP_COLORS and random.random() < .66
                 if harm:
                     p["colors"] = pick_harmony()
+                p["colors"] = rich_colors(name, p["colors"])
                 if "count" in meta[3]:
                     p["count"] = random.randint(2, 10)
                 if "size" in meta[3]:
@@ -5093,6 +9627,7 @@ class Engine:
                 self.import_data(a.get("data"))
             elif kind == "journal_clear":
                 try:
+                    self.journal_cache = None
                     os.remove(self.journal_path())
                 except OSError:
                     pass
@@ -5125,11 +9660,19 @@ class Engine:
                     self.playing_list = True
             elif kind == "ping":
                 threading.Thread(target=self.measure_ping, daemon=True).start()
-            elif kind == "fps":
-                try:
-                    self.fps = max(10, min(60, int(a.get("value", FPS))))
-                except (TypeError, ValueError):
-                    pass
+            elif kind == "sendmode":
+                if a.get("value") in SENDMODES:
+                    self.sendmode = a["value"]
+            elif kind == "preload":
+                self.preload = max(1, min(PRELOAD_MAX, int(a.get("value", 2))))
+                self.flush = True
+            elif kind == "cut":
+                self.cuts = [c for c in CUTS if (
+                    bool(a.get("on")) if c == a.get("name") else c in self.cuts)]
+            elif kind == "vivid":
+                self.vivid = max(0, min(100, int(a.get("value", 60))))
+            elif kind == "soft":
+                self.soft = EDGES["on"] = bool(a.get("on"))
             elif kind == "autostart":
                 self.autostart = bool(a.get("on"))
             elif kind in ("spark", "spark_step"):
@@ -5197,7 +9740,7 @@ class Engine:
                     number, count, seconds, a.get("themes"),
                     read_options(a), favs, fmem, self.music_stars,
                     a.get("pool") or [])
-                self.show_name = "Spectacle au hasard"
+                self.show_name = "Liste au hasard"
                 self.preview = None
                 pl.start()
                 self.playing_list = True
@@ -5220,7 +9763,7 @@ class Engine:
                 self.playing_list = True
             elif kind == "dj":
                 if "themes" in a:
-                    self.dj["themes"] = chosen_groups(a["themes"])
+                    self.dj["themes"] = dj_groups(a["themes"])
                 if "g" in a:
                     keep = self.dj["on"]
                     self.dj = dict(dj_settings({"themes": self.dj["themes"],
@@ -5250,16 +9793,18 @@ class Engine:
             elif kind == "show_delete":
                 del self.shows[int(a["i"])]
             elif kind == "fav_save":
-                # on garde ce qu'on voit : l'effet de la liste si elle joue
-                seen = (pl.current.layers
-                        if self.playing_list and pl.current else layers)
-                name = str(a["name"]).strip()[:40] or " + ".join(
-                    p["effect"] for p in seen)
-                self.favorites.append({"name": name, "layers": [
-                    copy_params(p) for p in seen]})
+                seen = [copy_params(p) for p in self.seen_layers()]
+                name = str(a.get("name", "")).strip()[:40]
+                if name or not any(f["layers"] == seen for f in self.favorites):
+                    self.favorites.append({"name": name or " + ".join(
+                        p["effect"] for p in seen)[:40], "layers": seen})
             elif kind == "fav_star":
                 f = self.favorites[int(a["i"])]
                 f["star"] = not f.get("star", False)
+            elif kind == "fav_rename":
+                name = str(a.get("name", "")).strip()[:40]
+                if name:
+                    self.favorites[int(a["i"])]["name"] = name
             elif kind == "fav_load":
                 layers[:] = [copy_params(p)
                              for p in self.favorites[int(a["i"])]["layers"]]
@@ -5330,9 +9875,10 @@ class Engine:
                 self.preview = None
             elif kind == "loop":
                 pl.loop = bool(a["value"])
+        self.rev += 1
         if kind == "mood" and not self.live:
             self.set_live(True)
-        self.save()
+        self.save_soon()
 
 
 GIF_Z = (
@@ -7880,6 +12426,11 @@ def gif_page():
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"       # la connexion reste ouverte entre deux demandes
+    timeout = 60
+    wbufsize = -1                       # en-têtes et contenu dans le même envoi
+    disable_nagle_algorithm = True
+
     def log_message(self, *args):
         pass
 
@@ -7907,8 +12458,8 @@ class Handler(BaseHTTPRequestHandler):
         found = re.search(r"sapin_auth=([0-9a-f]+)", self.headers.get("Cookie", ""))
         return bool(found) and found.group(1) in eng.tokens
 
-    def state(self):
-        st = self.server.engine.state()
+    def state(self, known=None):
+        st = self.server.engine.state(known)
         if not self.is_local():
             st = dict(st, remote=dict(st["remote"], pin=""))
         return st
@@ -7920,12 +12471,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         if self.path == "/":
             self.reply(PAGE, "text/html")
-        elif self.path == "/state":
-            self.reply(self.state())
+        elif self.path == "/state" or self.path.startswith("/state?rev="):
+            known = self.path[11:]
+            self.reply(self.state(int(known) if known.isdigit() else None))
+        elif self.path.startswith("/view"):
+            self.reply(self.server.engine.view(self.path[8:]))
         elif self.path == "/frame":
             self.reply(self.server.engine.frame())
         elif self.path == "/gif":
             self.reply(gif_page(), "text/html")
+        elif self.path == "/hits":
+            self.reply(self.server.engine.hits_text(), "text/plain")
         elif self.path == "/journal":
             self.reply(self.server.engine.journal_text() or "(vide)\n",
                        "text/plain")
@@ -7954,6 +12510,15 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("do") == "audio":
                 eng.hear(data)
                 return self.reply({"ok": 1})
+            if data.get("do") == "game":        # coups joués : rien à enregistrer
+                with eng.lock:
+                    if eng.game.feed([e for e in data["ev"] if isinstance(e, dict)]):
+                        eng.flush = eng.preload > 2
+                return self.reply({"ok": 1})
+            if data.get("do") == "spark_step" and not data.get("delta"):
+                # simple question de la notification : ni enregistrement, ni état complet
+                return self.reply({"spark_pct": eng.spark_pct, "lit": bool(
+                    eng.live and not eng.dark and not eng.sched_off())})
             eng.action(data)
         except (ValueError, KeyError, IndexError, TypeError):
             return self.send_error(400)
@@ -8030,13 +12595,15 @@ background-size:24px 24px;min-height:46px}
 button{cursor:pointer}
 header{position:sticky;top:0;z-index:5;background:#0d0f1c;padding:8px 12px;
 border-bottom:1px solid #262a4a}
-canvas{display:block;width:100%;height:30vh;min-height:170px;max-height:300px;
+canvas{display:block;width:100%;height:21vh;min-height:130px;max-height:220px;
 background:#05060d;border-radius:14px}
 #meter{height:64px;min-height:0;max-height:none}
 #viewbox{position:relative}
+#flirt{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);width:max-content;max-width:82%;padding:9px 15px;border-radius:18px;background:#fff;color:#c4123f;font-size:15px;font-weight:700;text-align:center;pointer-events:none}
+#viewbox.min #flirt{display:none}
 .vbtn{position:absolute;top:8px;height:34px;padding:0 13px;border-radius:17px;
 background:rgba(13,15,28,.78);border:1px solid #4a5090;font-size:14px;font-weight:600}
-#djwarn{position:fixed;inset:0;background:#000b;z-index:60;display:flex;align-items:center;justify-content:center;padding:20px}#djwarn[hidden]{display:none}#djwarn>div{background:#1b1e3a;border-radius:14px;padding:18px;max-width:380px}#helpbtn{left:8px}#viewtoggle{top:auto;bottom:8px;left:8px}#vprev,#vnext{top:auto;bottom:8px;padding:0 11px}#vprev{left:98px}#vnext{left:146px}
+#djwarn{position:fixed;inset:0;background:#000b;z-index:60;display:flex;align-items:center;justify-content:center;padding:20px}#djwarn[hidden]{display:none}#djwarn>div{background:#1b1e3a;border-radius:14px;padding:18px;max-width:380px}#helpbtn{left:8px}#viewtoggle{top:auto;bottom:8px;left:8px}#vprev,#vnext{top:auto;bottom:8px;padding:0 11px}#vprev{right:56px}#vnext{right:8px}
 #viewbox.min{display:flex;gap:5px;flex-wrap:nowrap;padding:6px 0}#viewbox.min canvas{display:none}#viewbox.min .vbtn{position:static;padding:0 9px;font-size:14px;white-space:nowrap}#viewbox.min #vprev,#viewbox.min #vnext{padding:0 8px}
 .foldh,summary{cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px}.foldh::after,summary::after{content:'';flex:none;width:28px;height:28px;background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><path d='M4 8l8 9 8-9z' fill='%23ffffff'/></svg>") center/24px 24px no-repeat;transition:transform .15s}.fold.shut>.foldh::after,details:not([open])>summary::after{transform:rotate(-90deg)}summary{list-style:none}summary::-webkit-details-marker{display:none}.fold.shut>.foldbody{display:none}
 h3.foldh,details>summary{background:#1b1f3d;border:1px solid #333a70;border-radius:12px;padding:0 6px 0 14px;color:#eef;font-size:15px;font-weight:600;text-transform:none;letter-spacing:0}
@@ -8050,7 +12617,8 @@ main section>h3:first-child{border-top:0;padding-top:0;margin-top:18px}
 #nowbar .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.04em;
 color:#9ea6ff;background:#1b1e38;border-radius:8px;padding:3px 8px;flex:none}
 #nowname{font-size:15px;font-weight:600;overflow:hidden;white-space:nowrap;
-text-overflow:ellipsis;min-width:0}
+text-overflow:ellipsis;min-width:0;flex:1}
+#nowkeep{flex:none;min-width:52px;margin:0}
 #langmenu{position:absolute;top:46px;right:8px;background:#1b1e38;
 border:1px solid #3a3f6b;border-radius:12px;padding:6px;z-index:6}
 #langmenu button{display:block;width:100%;margin:2px 0;text-align:left}
@@ -8082,11 +12650,26 @@ overflow:auto;padding:16px}
 #moodbtn{flex:1 1 0;min-width:0;font-weight:700;background:#3a2f7a;border:1px solid #6f5fd0}
 #live.on{background:#178a47;border-color:#178a47}
 #status{font-size:13px;color:#a9aed0;margin-top:5px;text-align:center}
+.livebar #live.alone{background:#17603a;flex:2;font-size:14px;white-space:normal}
+#status.go{color:#ffd9a0;text-decoration:underline;padding:6px 0}
+.who{font-weight:600;font-size:14px;margin:12px 2px 0;color:#d5d8f0}
+.livebar button{font-size:15px;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg{display:flex;gap:4px;padding:4px;background:#11142a;border:1px solid #2a2f58;border-radius:14px}
+.seg button{flex:1;min-width:0;background:none;padding:10px 6px;font-size:15px;font-weight:600;color:#a9aed0}
+.seg button.on{background:#4b55d6;color:#fff}
+.stick{position:sticky;top:var(--head,0px);z-index:4;margin:10px 0}
 main{padding:0 12px}
 h3{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#8f95c0;
 margin:18px 0 8px}
 .card{background:#171a30;border-radius:16px;padding:12px;margin-top:10px}
 .row{display:flex;gap:8px;align-items:center;margin:8px 0}
+.card.line{padding:8px 12px;margin-top:6px}
+#stage .line{border-top:1px solid #333a66;padding:6px 0}
+.lhead{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;user-select:none;overflow-wrap:anywhere}
+.lhead .sub{font-size:13px;color:#a9aed0;margin-top:2px}
+.lhead i{font-style:normal;color:#9ea6ff;transition:transform .15s}.lhead.open i{transform:rotate(90deg)}
+.tipbtn{min-height:0;min-width:0;width:32px;height:32px;padding:0;border-radius:50%;font-size:14px;font-weight:700;margin-left:8px;vertical-align:middle;flex:none}
+.row>.tipbtn{margin-left:auto}
 .grow{flex:1;min-width:0}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
 .on{background:#4b55d6}
@@ -8107,7 +12690,8 @@ input[type=range].hue::-webkit-slider-thumb{-webkit-appearance:none;width:36px;h
 input[type=checkbox]{width:24px;height:24px;accent-color:#6d77ff}
 .swatch{width:48px;height:48px;border:3px solid #444a78;border-radius:50%;
 padding:0}
-.swatch.on{border-color:#fff}
+.swatch.on{border-color:#fff;box-shadow:0 0 0 3px #6f74ff}
+.swatch.tick{display:inline-flex;align-items:center;justify-content:center;font-size:24px;font-weight:900;line-height:1}
 #families{margin-bottom:8px}
 .themes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .themes button{font-size:13px;padding:8px 3px}
@@ -8116,7 +12700,7 @@ padding:0}
 .rb{background:conic-gradient(red,#ff0,#0f0,#0ff,#00f,#f0f,red)!important}
 nav{position:fixed;bottom:0;left:0;right:0;display:flex;gap:6px;padding:8px;
 background:#151832;max-width:520px;margin:auto}
-nav button{flex:1;font-size:11px;padding:8px 2px}
+nav button{flex:1;min-width:0;font-size:11px;padding:8px 1px}
 nav i{display:block;font-style:normal;font-size:20px}
 </style>
 <header>
@@ -8126,25 +12710,26 @@ nav i{display:block;font-style:normal;font-size:20px}
 <button id="langbtn" class="vbtn" title="Langue">🌐 FR ▾</button>
 <button id="vprev" class="vbtn" title="Effet précédent">⏮</button>
 <button id="vnext" class="vbtn" title="Effet suivant">⏭</button>
-<div id="langmenu" hidden></div></div>
-<div id="nowbar" hidden><span class="lbl">En cours</span><b id="nowname"></b></div>
+<div id="langmenu" hidden></div><div id="flirt" hidden></div></div>
+<div id="nowbar" hidden><span class="lbl">En cours</span><b id="nowname"></b><button id="nowkeep" title="Enregistrer l'effet en cours">💾</button></div>
 <div id="updbanner" hidden><span>Nouvelle version disponible : <b id="bantag"></b></span> <a id="banlink" href="#" target="_blank">Télécharger</a><button id="bandel" title="Fermer">✕</button></div>
-<div class="livebar"><button id="live">Allumer sur le sapin</button>
-<button id="moodbtn">✨ Ambiance rapide</button></div>
+<div class="livebar"><button id="live">Allumer le sapin</button>
+<button id="moodbtn">✨ Ambiance</button></div>
 <div id="status"></div>
 </header>
 <main>
 <section id="tab-fx">
- <h3>Calques (effets superposés)</h3>
- <div class="chips" id="layers"></div>
- <div class="row" id="moderow">Mélange<select id="mode" class="grow"></select>
- <button id="layer_del">Retirer</button></div>
- <div class="fold" id="fold_fx"><h3 class="foldh" data-k="fx">Effet<span class="foldnow" id="foldnow"></span></h3><div class="foldbody">
+ <div class="seg stick"><button id="segpick" class="on">Choisir</button><button id="segset">Régler</button></div>
+ <div id="fxpick">
+ <div id="pickhint" style="font-size:13px;color:#a9aed0;margin:4px 0" hidden></div>
  <div class="chips" id="families"></div>
  <div class="row"><button id="star" class="grow"></button>
  <button id="musicstar" class="grow"></button></div>
- <div id="grid"></div></div></div>
- <h3>Couleurs</h3>
+ <div id="grid"></div>
+ </div>
+ <div id="fxset" hidden>
+ <div id="foldnow" style="font-weight:700;margin:6px 0"></div>
+ <h3 style="border:0;margin-top:0;padding-top:0">Couleurs</h3>
  <div class="card">
   <div class="chips" id="colors"></div>
   <div id="picker" hidden>
@@ -8158,7 +12743,7 @@ nav i{display:block;font-style:normal;font-size:20px}
   </div>
   <div class="row"><input type="checkbox" id="rainbow">Tout en arc-en-ciel</div>
  </div>
- <div class="fold" id="fold_gen"><h3 class="foldh" data-k="gen">Réglages</h3><div class="foldbody">
+ <h3>Mouvement</h3>
  <div class="row"><button id="random_effect" class="grow on">🎲 Aléatoire pour cet effet</button></div>
  <div class="card" id="sliders">
   <div id="w_origin"><label>Point de départ</label>
@@ -8172,42 +12757,49 @@ nav i{display:block;font-style:normal;font-size:20px}
   <h3>Fond (derrière l'effet)</h3>
   <div class="card" id="bgcard"><div class="chips" id="bgcolors"></div></div>
  </div>
- </div></div>
- <div class="fold" id="fold_spark"><h3 class="foldh" data-k="spark">Scintillements</h3><div class="foldbody">
+ <div class="fold shut" id="fold_spark"><h3 class="foldh" data-k="spark">Scintillements</h3><div class="foldbody">
  <div class="card" id="sparkcard">
   <div id="sparkopts">
    <label>Couleur des scintillements</label>
    <div class="chips" id="sparkcolors"></div>
+   <div id="sparkpick" hidden>
+    <div class="row" style="margin-top:10px"><label class="grow" style="margin:0">Couleur sur mesure</label><span id="sdot" class="dot"></span></div>
+    <input type="range" id="shue" min="0" max="359" class="hue">
+    <label>Plus ou moins de blanc</label>
+    <input type="range" id="swhite" min="0" max="100" class="hue whitebar">
+   </div>
    <div class="row">Couleurs<select id="spark_cmode" class="grow"></select></div>
    <div class="row">Style<select id="spark_style" class="grow"></select></div>
    <div id="w_spark_dir"><label>Orientation</label>
    <select id="spark_dir" style="width:100%"></select></div>
   </div>
- </div></div></div>
+ </div> </div></div>
+ <div class="fold shut" id="fold_layers"><h3 class="foldh" data-k="layers">Calques<span class="foldnow" id="laynow"></span></h3><div class="foldbody">
+ <div style="font-size:13px;color:#a9aed0;margin-bottom:8px">Superpose jusqu'à trois effets.</div>
+ <div class="chips" id="layers"></div>
+ <div class="row" id="moderow">Mélange<select id="mode" class="grow"></select>
+ <button id="layer_del">Retirer</button></div>
+ </div></div>
  <h3>Garder cet effet</h3>
- <div class="row"><input id="favname" class="grow" placeholder="Nom (facultatif)">
- <button id="fav_save" class="on">⭐ Enregistrer</button></div>
+ <div class="row"><input id="favname" class="grow" placeholder="Nom (facultatif)"></div>
+ <div class="row"><button id="fav_save" class="grow on">💾 Enregistrer l'effet que je règle</button></div>
+ </div>
 </section>
-<section id="tab-random" hidden>
- <h3>Effets où le hasard pioche</h3>
+<section id="tab-fav" hidden>
+ <h3 id="favh">Mes effets enregistrés</h3><div id="favs"></div>
+ <div class="tip card" data-on="favh">⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.</div>
+</section>
+<section id="tab-list" hidden>
+ <div class="who">📱 Joué par le téléphone : l'appli doit rester ouverte.</div>
  <div class="card">
-  <div class="row"><button id="pall" class="grow">Tous</button>
-  <button id="pnone" class="grow">Aucun</button></div>
-  <div id="themes" class="themes"></div>
-  <div id="pcount" style="font-size:13px;color:#a9aed0;margin:6px 0"></div>
-  <details><summary>Choisir effet par effet</summary><div id="plist"></div></details>
+  <div class="row"><button id="play" class="grow on">▶ Lancer depuis le téléphone</button></div>
+  <div class="row"><button id="prev" class="grow" aria-label="Précédent">⏮</button>
+  <button id="stop_list" class="grow">Stop</button>
+  <button id="next" class="grow" aria-label="Suivant">⏭</button></div>
+  <div class="row"><input type="checkbox" id="loop"><label for="loop" style="margin:0">En boucle</label></div>
  </div>
- <h3>Style</h3>
- <div class="card" id="gauges"></div>
- <div class="card">
-  <div class="row">Calques par effet<select id="rlayers" class="grow">
-  <option selected>1</option><option>2</option><option>3</option></select></div>
-  <div class="row"><button id="surprise" class="grow on">🎲 Un effet au hasard
-  </button></div>
-  <div class="row"><button id="rsave" class="grow">⭐ Enregistrer l'effet affiché
-  </button></div>
- </div>
- <h3>Créer un spectacle au hasard</h3>
+ <details><summary>Mes listes enregistrées</summary><div id="shows"></div></details>
+ <div class="fold shut" id="fold_rand"><h3 class="foldh" data-k="rand">🎲 Créer une liste au hasard</h3><div class="foldbody">
  <div class="card">
   <div class="row">Nombre d'effets<input type="number" id="rnumber" value="300"
   min="1" max="1000" class="grow"></div>
@@ -8216,11 +12808,99 @@ nav i{display:block;font-style:normal;font-size:20px}
   value="30" min="3" class="grow"></div>
   <div class="row"><button id="show" class="grow on">Créer et lancer</button>
   </div>
-  <div>Remplace la liste de lecture actuelle. Avec des thèmes, la durée de
+  <div class="tip" data-on="rnumber">Remplace la liste de lecture actuelle. Avec des thèmes, la durée de
   chaque effet varie autour de la valeur choisie.</div>
-  <div class="row"><button id="ssave" class="grow">💾 Enregistrer ce spectacle
-  </button></div>
  </div>
+ <div class="fold small shut" id="fold_pool"><h3 class="foldh" data-k="pool">Effets où le hasard pioche</h3><div class="foldbody">
+  <div class="row"><button id="pall" class="grow">Tous</button>
+  <button id="pnone" class="grow">Aucun</button></div>
+  <div id="themes" class="themes"></div>
+  <div id="pcount" style="font-size:13px;color:#a9aed0;margin:6px 0"></div>
+  <details><summary>Choisir effet par effet</summary><div id="plist"></div></details>
+ </div></div>
+ <div class="fold small shut" id="fold_style"><h3 class="foldh" data-k="style">Style du hasard</h3><div class="foldbody">
+ <div id="gauges"></div>
+ </div></div>
+ <div class="fold small shut" id="fold_one"><h3 class="foldh" data-k="one">Un seul effet au hasard</h3><div class="foldbody">
+  <div class="row">Calques par effet<select id="rlayers" class="grow">
+  <option selected>1</option><option>2</option><option>3</option></select></div>
+  <div class="row"><button id="surprise" class="grow on">🎲 Un effet au hasard
+  </button></div>
+  <div class="row"><button id="rsave" class="grow">💾 Enregistrer l'effet affiché
+  </button></div>
+ </div></div>
+ </div></div>
+ <div class="fold" id="fold_items"><h3 class="foldh" data-k="items">Effets de la liste<span class="foldnow" id="listtotal"></span></h3><div class="foldbody">
+ <div class="row"><input id="showname" class="grow" placeholder="Nom de la liste">
+ <button id="show_save">💾 Enregistrer</button></div>
+ <div class="fold small shut" id="fold_edit"><h3 class="foldh" data-k="edit">Modifier la liste</h3><div class="foldbody">
+  <div class="row">Durée (secondes)<input type="number" id="duration" value="30"
+  min="3" class="grow"></div>
+  <div class="row"><button id="add" class="grow on">Ajouter l'effet en cours
+  </button></div>
+  <div class="row">Même durée pour tous<input type="number" id="alldur"
+  value="30" min="3" class="grow"><button id="setdur">Appliquer</button></div>
+  <div class="row"><button id="shuffle" class="grow">🔀 Mélanger la liste</button>
+  <button id="rtrans" class="grow">🎲 Transitions au hasard</button></div>
+ </div></div>
+ <div id="items"></div>
+ </div></div>
+</section>
+<section id="tab-film" hidden>
+ <div class="who">🎄 Joué par le sapin tout seul : tu peux fermer l'appli.</div>
+ <div class="card">
+  <b>1. Les effets</b>
+  <div style="font-size:13px;color:#a9aed0;margin-top:6px">Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.</div>
+ <div class="fold small shut" id="fold_srand"><h3 class="foldh" data-k="srand">🎲 Au hasard</h3><div class="foldbody">
+  <div style="font-size:13px;color:#a9aed0">Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.</div>
+  <div class="row"><label class="grow" style="font-size:13px"><span>Boucle (secondes)</span><input type="number" id="srloop" min="2" max="60" value="12" style="width:100%"></label>
+  <label class="grow" style="font-size:13px"><span>Durée maximum (minutes)</span><input type="number" id="srmin" min="1" max="600" value="30" style="width:100%"></label></div>
+  <div class="row"><label class="grow" style="font-size:13px"><span>Nombre d'effets</span><select id="srmany" style="width:100%"><option value="max">Le maximum</option><option value="n">Un nombre précis</option></select></label>
+  <label class="grow" style="font-size:13px" id="srnumbox" hidden><span>Combien ?</span><input type="number" id="srnum" min="1" max="100" value="10" style="width:100%"></label></div>
+  <label style="font-size:13px"><span>Transitions</span><select id="srtrans" style="width:100%"></select></label>
+  <div class="row"><button id="srgo" class="grow on">Créer le spectacle</button></div>
+ </div></div>
+ <div class="fold small shut" id="fold_stall"><h3 class="foldh" data-k="stall">Régler tous les effets</h3><div class="foldbody">
+  <div class="row"><label class="grow" style="font-size:13px"><span>Boucle (secondes)</span><input type="number" id="allloop" min="2" max="60" value="12" style="width:100%"></label>
+  <label class="grow" style="font-size:13px" id="allplaybox"><span>Joue pendant (secondes)</span><input type="number" id="allplay" min="5" max="7200" value="60" style="width:100%"></label></div>
+  <label style="font-size:13px"><span>Transitions</span><select id="alltrans" style="width:100%"></select></label>
+  <div class="row"><button id="stageall" class="grow">Appliquer à tous</button></div>
+ </div></div>
+ <div class="fold small shut" id="fold_stages"><h3 class="foldh" data-k="stages">Mes spectacles<span class="foldnow" id="stagesnow"></span></h3><div class="foldbody">
+  <div id="stages"></div>
+  <div class="row"><input id="stagename" class="grow" maxlength="40" placeholder="Nom du spectacle"><button id="stagekeep">💾 Enregistrer</button></div>
+  <div style="font-size:13px;color:#a9aed0">Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.</div>
+ </div></div>
+ <div class="fold small" id="fold_stage"><h3 class="foldh" data-k="stage">La liste<span class="foldnow" id="stagenow"></span></h3><div class="foldbody">
+  <div id="stage"></div>
+  <div class="row"><select id="stagefav" class="grow"></select><button id="stageadd">Ajouter</button></div>
+ </div></div>
+ </div>
+ <div class="card">
+  <b>2. L'envoi</b>
+  <div id="stageinfo" style="white-space:pre-line;font-size:13px;color:#a9aed0;margin:6px 0"></div>
+  <div class="row"><button id="stagesave" class="grow on">Enregistrer dans le sapin</button></div>
+  <div class="row"><button id="stageplay" class="grow">▶ Lancer dans le sapin</button></div>
+  <div class="filmout"></div>
+ </div>
+ <div class="card" id="timercard">
+  <b>Minuterie du sapin</b>
+  <div class="row"><input type="checkbox" id="ftimer"><label for="ftimer" class="grow" style="margin:0">Allumer et éteindre tous les jours</label></div>
+  <div class="row"><input type="time" id="fton" class="grow"> → <input type="time" id="ftoff" class="grow"></div>
+  <div style="font-size:13px;color:#a9aed0">Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).</div>
+ </div>
+ <div class="fold shut" id="fold_fmem"><h3 class="foldh" data-k="fmem">Mémoire et limites</h3><div class="foldbody">
+ <div class="card">
+  <div id="fmseen" style="font-size:14px;margin:4px 0"></div>
+  <div id="fcfilmsbox"><label>Films joués à la suite <b id="fcfilmsv"></b></label>
+  <input type="range" id="fcfilms" min="1" max="100" step="1" style="width:100%"></div>
+  <label>Mémoire utilisée <b id="fcmemv"></b></label>
+  <input type="range" id="fcmem" min="10" max="100" step="5" style="width:100%">
+  <div class="row"><button id="fmgo" class="grow on">Mesurer la mémoire</button><button id="fmforget" class="grow">Oublier la mesure</button></div>
+  <div style="font-size:13px;color:#a9aed0">Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.</div>
+  <div class="row"><button id="stagewipe" class="grow">Effacer la mémoire</button></div>
+ </div>
+ </div></div>
 </section>
 <section id="tab-music" hidden>
  <h3>Mode DJ automatique</h3>
@@ -8230,52 +12910,20 @@ nav i{display:block;font-style:normal;font-size:20px}
   <input type="range" id="gain2" min="0" max="100" step="5" style="width:100%">
   <div id="djmicmsg" style="font-size:13px;color:#ffb3b3"></div>
   <div id="djnow" style="font-size:13px;color:#a9aed0;margin:6px 0"></div>
-  <div style="font-size:13px;color:#a9aed0;margin-bottom:6px">Thèmes où le DJ
-  pioche (aucun = tous les effets)</div>
+  <div style="font-size:13px;color:#a9aed0;margin-bottom:6px">Effets où le DJ pioche</div>
   <div id="djthemes" class="themes"></div>
   <div id="djg"></div>
-  <div style="font-size:13px;color:#a9aed0">Sur les basses : flashs généraux et
+ <div class="fold small shut" id="fold_djfine"><h3 class="foldh" data-k="djfine">Réglages fins</h3><div class="foldbody">
+  <div id="djfine"></div>
+ </div></div>
+  <div class="tip" data-on="djon" style="font-size:13px;color:#a9aed0">Sur les basses : flashs généraux et
   accélérations. Sur les gros drops : ralentis, marche arrière, changements de
   couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y
   en a jamais, sinon des salves de points flashy apparaissent au hasard.
   Sans micro, le DJ reste en ambiance douce.</div>
-  <div style="font-size:13px;color:#a9aed0;margin-top:6px">Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.</div>
+  <div class="tip" data-on="djon" style="font-size:13px;color:#a9aed0;margin-top:6px">Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.</div>
  </div>
 <button id="mic" hidden></button>
-</section>
-<section id="tab-fav" hidden>
- <h3>Mes effets enregistrés</h3><div id="favs"></div>
- <div class="card" style="margin-top:12px">⭐ Favoris : effets généraux · 🎵 Favoris musique :
- effets réservés aux ambiances musicales. Les deux sélections sont disponibles
- dans Hasard et dans le mode DJ.</div>
-</section>
-<section id="tab-list" hidden>
- <div class="card">
-  <div class="row"><button id="prev" class="grow">⏮ Précédent</button>
-  <button id="play" class="grow on">▶ Lancer</button>
-  <button id="next" class="grow">Suivant ⏭</button></div>
-  <div class="row"><input type="checkbox" id="loop">En boucle
-  <button id="stop_list" class="grow">Stop</button>
-  <button id="save_now" class="grow">💾 Enregistrer l'effet en cours</button></div>
- </div>
- <div class="card">
-  <div class="row">Durée (secondes)<input type="number" id="duration" value="30"
-  min="3" class="grow"></div>
-  <div class="row"><button id="add" class="grow on">Ajouter l'effet en cours
-  </button></div>
- </div>
- <div class="card">
-  <div class="row">Même durée pour tous<input type="number" id="alldur"
-  value="30" min="3" class="grow"><button id="setdur">Appliquer</button></div>
-  <div class="row"><button id="shuffle" class="grow">🔀 Mélanger la liste</button>
-  <button id="rtrans" class="grow">🎲 Transitions au hasard</button></div>
- </div>
- <div class="row"><input id="showname" class="grow" placeholder="Nom de la liste">
- <button id="show_save" class="on">💾 Enregistrer la liste</button></div>
- <details><summary>Mes listes enregistrées</summary><div id="shows"></div></details>
- <h3>Les effets de la liste</h3>
- <div style="font-size:14px;color:#a9aed0;margin-bottom:8px">Durée totale : <b id="listtotal"></b></div>
- <div id="items"></div>
 </section>
 <section id="tab-lights" hidden>
  <div class="fold" id="fold_conn"><h3 class="foldh" data-k="conn">Connexion</h3><div class="foldbody">
@@ -8284,15 +12932,6 @@ nav i{display:block;font-style:normal;font-size:20px}
  <div id="lights"></div>
  <div class="row"><input id="ip" class="grow" placeholder="ou adresse IP">
  <button id="connect">Ajouter</button></div>
- <div class="card">
-  <b>Diagnostic</b>
-  <div id="perf" style="font-size:13px;color:#a9aed0;margin-top:6px"></div>
-  <div id="fpsdecl" style="font-size:13px;color:#a9aed0;margin-top:4px" hidden></div>
-  <div class="row"><button id="fluid" class="grow">Tester la fluidité (10 s)</button></div>
-  <div id="fluidres" style="font-size:13px;color:#a9aed0;margin-bottom:6px" hidden></div>
-  <label>Images par seconde envoyées<b id="fpsval"></b></label>
-  <input type="range" id="fps" min="10" max="60" step="1">
- </div>
  </div></div>
  <div class="fold" id="fold_bright"><h3 class="foldh" data-k="bright">Luminosité</h3><div class="foldbody">
  <div class="card">
@@ -8300,10 +12939,15 @@ nav i{display:block;font-style:normal;font-size:20px}
   <input type="range" id="bright" min="5" max="100">
   <label>Luminosité de nuit <b id="nightv"></b></label>
   <input type="range" id="night" min="1" max="100" style="width:100%">
-  <div style="font-size:13px;color:#a9aed0;margin-top:6px">La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).</div>
+  <div class="tip" data-on="nightv" style="font-size:13px;color:#a9aed0;margin-top:6px">La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).</div>
+  <label style="margin-top:12px">Intensité des couleurs <b id="vividv"></b></label>
+  <input type="range" id="vivid" min="0" max="100" style="width:100%">
+  <div class="tip" data-on="vividv" style="font-size:13px;color:#a9aed0;margin-top:6px">Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.</div>
+  <div class="row" style="margin-top:10px"><input type="checkbox" id="soft">Bords adoucis</div>
+  <div class="tip" data-on="soft" style="font-size:13px;color:#a9aed0">Le mouvement glisse d'une LED à l'autre au lieu de sauter.</div>
  </div>
  </div></div>
- <div class="fold" id="fold_auto"><h3 class="foldh" data-k="auto">Automatismes</h3><div class="foldbody">
+ <div class="fold shut" id="fold_auto"><h3 class="foldh" data-k="auto2">Automatismes</h3><div class="foldbody">
  <div class="card" id="sched">
   <b>Plages horaires</b>
   <div class="row" style="margin-top:8px"><input type="checkbox" id="schedon">Activer les plages horaires</div>
@@ -8312,7 +12956,7 @@ nav i{display:block;font-style:normal;font-size:20px}
   <div id="schedover" hidden style="font-size:13px;color:#ffb3b3">Cette plage empiète sur une autre plage.</div>
   <div id="schedsame" hidden style="font-size:13px;color:#ffb3b3">Le début et la fin sont identiques.</div>
   <div class="row"><button id="addslot" class="grow">+ Ajouter une plage</button></div>
-  <div style="font-size:13px;color:#a9aed0;margin-top:6px">Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.</div>
+  <div class="tip" data-on="schedon" style="font-size:13px;color:#a9aed0;margin-top:6px">Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.</div>
  </div>
  <div class="card" id="remotecard">
   <b>Télécommande</b>
@@ -8327,7 +12971,7 @@ nav i{display:block;font-style:normal;font-size:20px}
  </div>
  <div class="card" id="rappcard">
   <div class="row"><input type="checkbox" id="rapp">Télécommande avec cette application</div>
-  <div style="font-size:13px;color:#a9aed0;margin-top:4px">À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.</div>
+  <div class="tip" data-on="rapp" style="font-size:13px;color:#a9aed0;margin-top:4px">À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.</div>
   <div id="rappbox" hidden>
    <div class="row"><input id="rappurl" class="grow" placeholder="Adresse, ex. http://192.168.1.20:8170"></div>
    <div class="row"><input id="rapppin" inputmode="numeric" maxlength="4" placeholder="Code à 4 chiffres"><button id="rappgo" class="on">Utiliser</button></div>
@@ -8336,19 +12980,19 @@ nav i{display:block;font-style:normal;font-size:20px}
  </div>
  <div class="card" id="autocard">
   <div class="row"><input type="checkbox" id="autostart">Allumer automatiquement au démarrage</div>
-  <div style="font-size:13px;color:#a9aed0;margin-top:4px">Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.</div>
+  <div class="tip" data-on="autostart" style="font-size:13px;color:#a9aed0;margin-top:4px">Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.</div>
   <div class="row" style="margin-top:10px"><b class="grow">Éteindre dans</b>
    <select id="sleepmin"><option value="30">30 min</option><option value="60" selected>1 h</option><option value="120">2 h</option><option value="180">3 h</option></select>
    <button id="sleepgo">Lancer</button></div>
   <div id="sleepnow" style="font-size:13px;color:#a9aed0;margin-top:4px" hidden></div>
   <div class="row" style="margin-top:10px"><input type="checkbox" id="nyear">Compte à rebours automatique le 31 décembre</div>
-  <div style="font-size:13px;color:#a9aed0;margin-top:4px">Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.</div>
+  <div class="tip" data-on="nyear" style="font-size:13px;color:#a9aed0;margin-top:4px">Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.</div>
  </div>
  </div></div>
  <div class="fold shut" id="fold_save"><h3 class="foldh" data-k="save">Sauvegardes</h3><div class="foldbody">
  <div class="card" id="backcard">
   <b>Sauvegarde complète</b>
-  <div style="font-size:13px;color:#a9aed0;margin:6px 0">Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.</div>
+  <div class="tip" style="font-size:13px;color:#a9aed0;margin:6px 0">Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.</div>
   <div class="row"><button id="exp_all" class="grow">Sauvegarder tout</button></div>
   <div class="row"><button id="imp_all" class="grow on">Restaurer une sauvegarde</button>
   <input type="file" id="impallfile" accept=".json,application/json,text/plain" hidden></div>
@@ -8357,7 +13001,7 @@ nav i{display:block;font-style:normal;font-size:20px}
  </div>
  <div class="card" id="iocard">
   <b>Effets et listes</b>
-  <div style="font-size:13px;color:#a9aed0;margin:6px 0">Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.</div>
+  <div class="tip" style="font-size:13px;color:#a9aed0;margin:6px 0">Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.</div>
   <div class="row"><button id="exp_fav" class="grow">Exporter mes favoris</button></div>
   <div class="row"><button id="exp_list" class="grow">Exporter la liste en cours</button></div>
   <div class="row"><button id="exp_shows" class="grow">Exporter mes listes enregistrées</button></div>
@@ -8368,6 +13012,14 @@ nav i{display:block;font-style:normal;font-size:20px}
  </div>
  </div></div>
  <div class="fold shut" id="fold_tools"><h3 class="foldh" data-k="tools">Outils et version</h3><div class="foldbody">
+ <div class="card">
+  <b>Diagnostic</b>
+  <div id="perf" style="font-size:13px;color:#a9aed0;margin-top:6px"></div>
+  <div id="fpsdecl" style="font-size:13px;color:#a9aed0;margin-top:4px" hidden></div>
+  <div class="row"><button id="fluid" class="grow">Tester la fluidité (10 s)</button></div>
+  <div id="fluidres" style="font-size:13px;color:#a9aed0;margin-bottom:6px" hidden></div>
+  <div style="font-size:13px;color:#a9aed0"><span id="fpslab">Cadence automatique, réglée sur tes guirlandes :</span> <b id="fpsval"></b></div>
+ </div>
  <div class="card" id="jcard">
   <details><summary><b>Journal de l'appli</b></summary>
   <div style="font-size:13px;color:#a9aed0;margin:6px 0">Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.</div>
@@ -8380,10 +13032,15 @@ nav i{display:block;font-style:normal;font-size:20px}
   <div style="font-size:13px;color:#a9aed0;margin:6px 0">Crée un GIF animé à envoyer dans l'appli Twinkly.</div>
   <div class="row"><button id="gifopen" class="grow">Ouvrir le générateur de GIF</button></div>
  </div>
+ <div class="card" id="gamecard" hidden>
+  <b>Sapinova, le jeu</b>
+  <div style="font-size:13px;color:#a9aed0;margin:6px 0">Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.</div>
+  <div class="row"><button id="gameopen" class="grow">🎮 Jouer à Sapinova</button></div>
+ </div>
  <div class="card" id="vercard">
   <div>Version <b id="ver"></b></div>
   <div class="row"><input type="checkbox" id="autoupd">Rechercher automatiquement les mises à jour</div>
-  <div style="font-size:13px;color:#a9aed0;margin:2px 0 6px">Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.</div>
+  <div class="tip" data-on="autoupd" style="font-size:13px;color:#a9aed0;margin:2px 0 6px">Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.</div>
   <div class="row"><button id="updbtn" class="grow">Rechercher une mise à jour</button></div>
   <div id="upd_wait" hidden style="font-size:13px;color:#a9aed0">Vérification en cours…</div>
   <div id="upd_ok" hidden style="font-size:13px;color:#a9aed0">Tu as la dernière version.</div>
@@ -8392,15 +13049,47 @@ nav i{display:block;font-style:normal;font-size:20px}
   <div id="upd_new" hidden style="font-size:13px;color:#a9aed0">Nouvelle version disponible : <b id="updtag"></b> <a id="updlink" href="#" target="_blank" style="color:#7fd0ff">Ouvrir la page de téléchargement</a></div>
  </div>
  </div></div>
+ <div class="card" id="quitcard" hidden style="margin-top:14px">
+  <div class="row"><button id="quit" class="grow" style="background:#8f2338">Fermer complètement l'appli</button></div>
+  <div style="font-size:13px;color:#a9aed0;margin-top:4px">Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.</div>
+ </div>
+ <div class="fold shut" id="fold_tech"><h3 class="foldh" data-k="tech">Essais</h3><div class="foldbody">
+ <div class="card">
+  <label style="margin-top:12px">Mode d'envoi (pour comparer)</label>
+  <select id="sendmode" style="width:100%"><option value="pauses">A · Petites pauses</option><option value="tour">B · Une guirlande après l'autre</option><option value="bloc">C · Tout d'un bloc</option></select>
+  <div style="border:1px solid #6b74c9;border-radius:12px;padding:10px;margin-top:14px">
+  <b>Version d'essai : mémoire des guirlandes</b>
+  <div style="font-size:13px;color:#a9aed0;margin-top:6px">Envoie une boucle de l'effet en cours, de plus en plus longue, pour voir jusqu'où ça passe. Les boucles s'ajoutent.</div>
+  <label style="margin-top:10px">Durée de la boucle <b id="filmsecv">10 s</b></label>
+  <input type="range" id="filmsec" min="2" max="90" value="10" style="width:100%">
+  <div class="row"><button id="filmtest" class="grow on">Envoyer la boucle</button><button id="filmlook" class="grow">Voir la place</button></div>
+  <div class="row"><button id="filmwipe" class="grow">Vider la mémoire</button><button id="filmlive" class="grow">Revenir au direct</button></div>
+  <div class="filmout"></div>
+  <pre id="filmmem" style="white-space:pre-wrap;font-size:13px;color:#a9aed0;margin:8px 0 0"></pre>
+  </div>
+  <div style="border:1px solid #6b74c9;border-radius:12px;padding:10px;margin-top:14px">
+  <b>Version d'essai : chercher les saccades</b>
+  <div class="row"><button id="stutter" class="grow on" style="min-height:64px;font-size:18px">Ça vient de saccader</button></div>
+  <label style="margin-top:12px">Préchargement <b id="preloadv"></b></label>
+  <input type="range" id="preload" min="0" max="11" step="1" style="width:100%">
+  <div id="preloadr" style="font-size:13px;color:#a9aed0"></div>
+  <div class="row" style="margin-top:10px"><input type="checkbox" id="cut_check">Couper l'interrogation des guirlandes</div>
+  <div class="row"><input type="checkbox" id="cut_memory">Couper le ménage de la mémoire</div>
+  <div class="row"><input type="checkbox" id="cut_file">Couper le petit fichier</div>
+  <pre id="hits" style="white-space:pre-wrap;font-size:13px;color:#a9aed0;margin:10px 0 0"></pre>
+  <div class="row"><button id="hitsclear" class="grow">Effacer le relevé</button></div>
+  </div>
+ </div>
+ </div></div>
 </section>
 </main>
 <nav>
 <button data-tab="fx" class="on"><i>✨</i>Effets</button>
 <button data-tab="fav"><i>⭐</i>Mes effets</button>
-<button data-tab="random"><i>🎲</i>Hasard</button>
-<button data-tab="list"><i>📋</i>Liste</button>
+<button data-tab="list"><i>📱</i>En direct</button>
+<button data-tab="film"><i>🎄</i>Dans le sapin</button>
 <button data-tab="music"><i>🎵</i>Musique</button>
-<button data-tab="lights"><i>🎄</i>Guirlandes</button>
+<button data-tab="lights"><i>⚙️</i>Réglages</button>
 </nav>
 <div id="djwarn" hidden><div>
 <p>Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.</p>
@@ -8410,18 +13099,23 @@ nav i{display:block;font-style:normal;font-size:20px}
 <div data-l="fr"><h2>Bienvenue dans Sapin Studio</h2>
 <p>Sapin Studio pilote ta guirlande Twinkly depuis ce téléphone, avec des effets en 3D qui suivent la vraie forme de ton sapin. Tout reste sur ton Wi-Fi : pas de compte, pas de cloud.</p>
 <h3>Démarrage rapide</h3>
-<p>1. Onglet <b>Guirlandes</b> → <b>Chercher mes guirlandes</b>. 2. Touche le grand bouton rouge <b>Allumer sur le sapin</b>. 3. Choisis un effet dans l'onglet <b>Effets</b>, ou laisse faire le <b>Hasard</b>.</p>
+<p>1. Onglet <b>Réglages</b> → <b>Chercher mes guirlandes</b>. 2. Touche le grand bouton rouge <b>Allumer le sapin</b>. 3. Choisis un effet dans l'onglet <b>Effets</b>, ou crée une liste au hasard dans <b>En direct</b>.</p>
+<p><b>Les onglets</b> : <b>Effets</b> (<b>Choisir</b> pour l'effet, <b>Régler</b> pour les couleurs, les curseurs et les calques), <b>Mes effets</b>, <b>En direct</b>, <b>Dans le sapin</b>, <b>Musique</b> et <b>Réglages</b>. <b>En direct</b> 📱 : joué par le téléphone, l'appli doit rester ouverte. <b>Dans le sapin</b> 🎄 : joué par le sapin tout seul, tu peux fermer l'appli.</p>
 <h3>Dans la visionneuse (en haut)</h3>
 <p><b>❓ Aide</b> ouvre cette page. <b>🌐</b> change la langue. Sous l'aperçu, la ligne <b>En cours</b> indique le nom de l'effet affiché. Tant que le bouton rouge n'est pas vert, tu ne vois que l'aperçu sur le téléphone : le vrai sapin n'est pas encore piloté.</p>
 <h3>1. Connecter la guirlande</h3>
 <p>Configure d'abord ta guirlande une fois avec l'appli Twinkly officielle (connexion Wi-Fi, et la cartographie 3D du sapin pour que les effets suivent sa forme). Ensuite : téléphone sur le <b>même Wi-Fi</b> que la guirlande, appli Twinkly <b>fermée</b>, puis <b>Chercher mes guirlandes</b> (jusqu'à 20 secondes). Plusieurs guirlandes sont réunies en un seul sapin.</p>
 <p>Rien trouvé ? Vérifie que ce n'est pas un Wi-Fi « invité » et que la guirlande est branchée. Certaines box bloquent la recherche : tape alors l'adresse IP de la guirlande (visible dans la liste des appareils de ta box) dans le champ <b>ou adresse IP</b>, puis <b>Ajouter</b>. Tu peux inverser haut/bas ou avant/arrière si le sapin est à l'envers.</p>
 <h3>2. Effets</h3>
-<p>Touche un effet pour l'essayer. Les familles et ★ Favoris filtrent la liste. Tu peux <b>superposer des calques</b> et choisir leur <b>mélange</b>. Pour chaque effet : <b>couleurs</b> (+ pour en ajouter, noir possible, minimum 2 pour les dégradés), <b>curseurs</b>, <b>point de départ</b>, <b>orientation</b>, <b>fond</b>, et <b>Scintillements ajoutés</b> (points qui flashent, couleur au choix). 🎲 donne un réglage aléatoire. <b>⭐ Enregistrer</b> garde l'effet avec tous ses réglages dans Mes effets. Fais défiler la page par la droite : la zone à droite des curseurs est libre pour ne pas les bouger sans le vouloir.</p>
-<h3>3. Hasard</h3>
-<p>Coche les familles (ou effet par effet, avec Tous / Aucun) où piocher. Les jauges règlent la part de scintillements, l'ambiance calme ou dynamique et les transitions. <b>Un effet au hasard</b> en crée un seul ; <b>Créer et lancer</b> fabrique une liste de lecture entière (jusqu'à 300 effets).</p>
-<h3>4. Mes effets et Liste</h3>
-<p><b>Mes effets</b> regroupe ce que tu as enregistré. ☆ = favori général, 🎵 = favori réservé à la musique ; les deux sont utilisables dans Hasard et dans le mode DJ. <b>Liste</b> : Lancer, Précédent / Suivant, durée de chaque effet (ou la même pour tous), transitions, mélange, en boucle, et enregistrement de la liste.</p>
+<p>Touche un effet pour l'essayer. <b>Tous</b> montre les effets sans les musicaux, <b>Effets musicaux</b> ceux qui suivent le son ; ★ Favoris et 🎵 Favoris musique filtrent aussi la liste. Tu peux <b>superposer des calques</b> et choisir leur <b>mélange</b>. Pour chaque effet : <b>couleurs</b> (+ pour en ajouter, noir possible, minimum 2 pour les dégradés), <b>curseurs</b>, <b>point de départ</b>, <b>orientation</b>, <b>fond</b>, et <b>Scintillements ajoutés</b> (points qui flashent, couleur au choix). 🎲 donne un réglage aléatoire. <b>💾 Enregistrer</b> garde l'effet avec tous ses réglages dans Mes effets. Fais défiler la page par la droite : la zone à droite des curseurs est libre pour ne pas les bouger sans le vouloir.</p>
+<h3>3. Listes au hasard</h3>
+<p>Onglet <b>En direct</b>, <b>Créer une liste au hasard</b>. Coche les familles (ou effet par effet, avec Tous / Aucun) où piocher. Les jauges règlent la part de scintillements, l'ambiance calme ou dynamique et les transitions. <b>Un effet au hasard</b> en crée un seul ; <b>Créer et lancer</b> fabrique une liste de lecture entière (jusqu'à 300 effets).</p>
+<h3>4. Mes effets, En direct et Dans le sapin</h3>
+<p><b>Mes effets</b> regroupe ce que tu as enregistré. Pour garder l'effet qui passe, avec ses couleurs et ses réglages, touche <b>💾</b> en haut, à côté de son nom : ça marche dans tous les onglets, pendant une liste ou en mode DJ. ☆ = favori général, 🎵 = favori réservé à la musique ; les deux sont utilisables dans les listes au hasard et le mode DJ. <b>En direct</b> : Lancer, Précédent / Suivant, durée de chaque effet (ou la même pour tous), transitions, mélange, en boucle, et enregistrement de la liste.</p>
+<p><b>Écrans plus courts</b> : dans la liste, le spectacle et Mes effets, chaque effet tient sur une ligne ; touche-la (ou <b>⋯</b>) pour ses réglages. <b>✏️ Renommer</b> change le nom d'un effet enregistré ou du spectacle. Un <b>?</b> ouvre l'explication d'un réglage.</p>
+<p><b>Spectacle dans le sapin</b> (onglet Dans le sapin) : ajoute l'effet en cours ou ceux de <b>Mes effets</b> (garde-les d'abord avec <b>💾</b>, en haut), choisis la longueur de la boucle et combien de temps chacun joue, puis <b>Enregistrer dans le sapin</b>. Une <b>transition</b> vers l'effet suivant est possible, sans obligation ; elle prend un film dans la mémoire, comme un effet. Les guirlandes jouent ensuite toutes seules : tu peux fermer l'appli. <b>Lancer</b> et <b>Arrêter le spectacle</b> marchent aussi plus tard, et <b>Effacer la mémoire</b> vide les guirlandes, effets de l'appli Twinkly compris. L'appli Twinkly ne montrera pas forcément ce spectacle. Un effet qui se construit fait toujours des tours entiers : la boucle et le temps joué sont ajustés au plus près de ton choix, pour ne pas le couper au milieu. <b>🎲 Spectacle au hasard</b> remplit la liste avec <b>Mes effets</b> seulement : il en faut au moins un, et une étoile ☆ Favori ne suffit pas. Il pioche sans dépasser la durée maximum ni la mémoire des guirlandes, dont le maximum est affiché. Plus les boucles sont courtes, plus il en rentre. Tu peux demander le maximum d'effets ou un nombre précis ; s'il le faut, les boucles sont raccourcies. Les guirlandes ne jouent qu'un certain nombre de films à la suite : dans <b>Mémoire et limites</b>, <b>Mesurer la mémoire</b> le cherche (toute la mémoire est effacée). Si un envoi est refusé, l'appli dit où ça bloque et propose de garder ce qui est passé. Ces boucles ne réagissent pas à la musique et les plages horaires de l'appli ne les commandent pas. Si la mémoire est pleine, l'appli te demande avant d'effacer les effets de l'appli Twinkly. <b>Mes spectacles</b> garde plusieurs spectacles avec leur nom ; ils sont aussi dans la sauvegarde complète. Quand le sapin joue tout seul, le grand bouton du haut l'indique, et un appui reprend la main en direct.</p>
+<p><b>Fermer complètement l'appli</b> (en bas de l'onglet Réglages) arrête tout : moteur, notification et plages horaires. Seul un spectacle gardé dans le sapin continue. La notification dépliée a aussi un bouton <b>Fermer complètement l'appli</b>.</p>
+<p><b>Minuterie du sapin</b> (onglet Dans le sapin) : une heure d'allumage et une heure d'extinction, les mêmes tous les jours, gardées dans les guirlandes. Elle marche même appli fermée, pour le spectacle. Les plages horaires de l'onglet Réglages, elles, servent au direct, avec l'appli ouverte. <b>Régler tous les effets</b> change d'un coup la boucle, la durée et la transition.</p>
 <h3>5. Musique et mode DJ</h3>
 <p>Le micro s'active tout seul (autorise-le la première fois) quand tu lances le mode DJ ou un effet de la famille Musique : le téléphone écoute l'enceinte, donc pose-le tout près d'elle. Les effets de la famille Musique suivent le rythme. Le <b>mode DJ</b> choisit seul les effets selon le volume et le tempo, avec trois jauges simples (vitesse, luminosité, durée moyenne d'un effet de 5 à 90 secondes ; le changement se fait sur une grosse basse ou un drop) ; réduis la <b>Sensibilité</b> si tout s'emballe, augmente-la si rien ne bouge.</p>
 <p>Le <b>mode DJ</b> active le micro tout seul et le coupe quand tu l'arrêtes ; le réglage de <b>Sensibilité</b> est juste sous le bouton.</p>
@@ -8430,36 +13124,44 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• Ou une <b>appli du Play Store</b> qui garde l'écran allumé.</p>
 <p>Laisse le téléphone branché. Si la musique s'arrête quand l'écran se verrouille, autorise Sapin Studio à tourner sans restriction dans les réglages de batterie.</p>
 <h3>6. Plages horaires et mode nuit</h3>
-<p>Dans l'onglet <b>Guirlandes</b>, la carte <b>Plages horaires</b> programme ton sapin. Ajoute des plages « de telle heure à telle heure » en mode <b>Jour</b> (luminosité normale) ou <b>Nuit</b> (luminosité réglable avec <b>Luminosité de nuit</b>). En dehors de toutes les plages, le sapin est éteint. Exemple : 07:00–23:00 Jour → le sapin s'allume à 7 h et s'éteint à 23 h ; ajoute 23:00–07:00 Nuit pour une veilleuse douce la nuit. Les plages qui passent minuit sont acceptées. Le téléphone doit rester allumé et branché, avec l'appli lancée.</p>
-<p><b>Télécommande</b> : dans l'onglet <b>Guirlandes</b>, active <b>Télécommande</b> et choisis un code à 4 chiffres. Sur un autre appareil du même Wi-Fi (iPhone, tablette, ordinateur), ouvre l'adresse affichée dans le navigateur et tape le code. Le téléphone Android reste le moteur : il doit rester allumé, avec l'appli ouverte (et c'est lui qui écoute la musique en mode DJ). N'active cette option que sur un Wi-Fi de confiance. En bas de l'onglet, tu vois la <b>version</b> et un bouton pour <b>rechercher une mise à jour</b>.</p>
-<p><b>Nouveautés</b> : le bouton <b>Réduire</b> sous l'aperçu le replie et l'arrête pour économiser la batterie. Les blocs <b>Effet</b>, <b>Réglages</b> et <b>Scintillements</b> se replient d'un tap. Les <b>scintillements</b> ont plusieurs couleurs (mélangées ou l'une après l'autre), un style (au hasard, balayage, vague, pulsations) et un curseur de douceur. Chaque <b>plage horaire</b> choisit Jour ou Nuit et lance la liste de lecture, le mode DJ ou rien de plus ; les plages ne peuvent pas se chevaucher et la liste reprend là où elle s'était arrêtée. La durée totale de la liste s'affiche, et la carte <b>Effets et listes</b> (onglet Guirlandes) exporte ou importe tes favoris et tes listes dans un fichier.</p>
-<p><b>Aussi</b> : <b>Couleur fixe</b> affiche une ou plusieurs couleurs sans bouger (curseur de respiration à 0). Chaque effet a sa <b>luminosité</b> : baisse-la pour que les scintillements ressortent. <b>Eau qui remplit</b> : un liquide tombe du haut, en filet ou en gouttes, le niveau monte en ondulant jusqu'en haut, puis tout se vide d'un coup comme une chasse d'eau, avec quelques éclaboussures. Dans l'onglet Guirlandes : <b>Allumer automatiquement au démarrage</b>, <b>Sauvegarde complète</b> et <b>Générateur de GIF</b>. Les listes peuvent contenir jusqu'à 1000 effets, et une guirlande qui se déconnecte est reconnectée toute seule.</p>
+<p>Dans l'onglet <b>Réglages</b>, la carte <b>Plages horaires</b> programme ton sapin. Ajoute des plages « de telle heure à telle heure » en mode <b>Jour</b> (luminosité normale) ou <b>Nuit</b> (luminosité réglable avec <b>Luminosité de nuit</b>). En dehors de toutes les plages, le sapin est éteint. Exemple : 07:00–23:00 Jour → le sapin s'allume à 7 h et s'éteint à 23 h ; ajoute 23:00–07:00 Nuit pour une veilleuse douce la nuit. Les plages qui passent minuit sont acceptées. Le téléphone doit rester allumé et branché, avec l'appli lancée.</p>
+<p><b>Télécommande</b> : dans l'onglet <b>Réglages</b>, active <b>Télécommande</b> et choisis un code à 4 chiffres. Sur un autre appareil du même Wi-Fi (iPhone, tablette, ordinateur), ouvre l'adresse affichée dans le navigateur et tape le code. Le téléphone Android reste le moteur : il doit rester allumé, avec l'appli ouverte (et c'est lui qui écoute la musique en mode DJ). N'active cette option que sur un Wi-Fi de confiance. En bas de l'onglet, tu vois la <b>version</b> et un bouton pour <b>rechercher une mise à jour</b>.</p>
+<p><b>Nouveautés</b> : le bouton <b>Réduire</b> sous l'aperçu le replie et l'arrête pour économiser la batterie. Les blocs <b>Effet</b>, <b>Réglages</b> et <b>Scintillements</b> se replient d'un tap. Les <b>scintillements</b> ont plusieurs couleurs (mélangées ou l'une après l'autre), une <b>couleur sur mesure</b> avec le bouton +, un style (au hasard, balayage, vague, pulsations) et un curseur de douceur. Chaque <b>plage horaire</b> choisit Jour ou Nuit et lance la liste de lecture, le mode DJ ou rien de plus ; si deux plages se chevauchent, la plus lumineuse gagne, et la liste reprend là où elle s'était arrêtée. La durée totale de la liste s'affiche, et la carte <b>Effets et listes</b> (onglet Réglages) exporte ou importe tes favoris et tes listes dans un fichier.</p>
+<p><b>Aussi</b> : <b>Couleur fixe</b> affiche une ou plusieurs couleurs sans bouger (curseur de respiration à 0). Chaque effet a sa <b>luminosité</b> : baisse-la pour que les scintillements ressortent. <b>Eau qui remplit</b> : un liquide tombe du haut, en filet ou en gouttes, le niveau monte en ondulant jusqu'en haut, puis tout se vide d'un coup comme une chasse d'eau, avec quelques éclaboussures. Dans l'onglet Réglages : <b>Allumer automatiquement au démarrage</b>, <b>Sauvegarde complète</b> et <b>Générateur de GIF</b>. Les listes peuvent contenir jusqu'à 1000 effets, et une guirlande qui se déconnecte est reconnectée toute seule.</p>
+<p><b>Nouveau en 1.10</b> : <b>54 nouveaux effets</b> dans la famille « Magie 3D », dessinés dans le volume du sapin : dragon, planètes, portail, phénix, baguette, étoile du sommet, givre, ballet de fées, et des effets qui se construisent (ruban, toile, tour, manège). Les derniers jouent sur de grosses masses : fusée, pendule géant, marée, avalanche, ressort. Le curseur <b>Intensité des couleurs</b> (onglet Réglages, Luminosité) retire le blanc caché dans les couleurs pâles, même pour les listes et favoris déjà enregistrés. Deux lumières superposées gardent leur couleur au lieu de virer au blanc. <b>Aussi en 3D</b> : train de Noël, essaim d'étoiles, et 25 nouveaux mélanges de couleurs vives. <b>Moins de saccades</b> : plus aucune autre tâche ne peut s'intercaler entre les morceaux d'une image. La cadence est <b>automatique</b>, juste sous celle que tes guirlandes annoncent : la jauge Images par seconde disparaît. Aussi : costumes de Noël, pull de Noël, sapin enneigé, bougie géante, sucette géante. Et deux farceurs : un sapin pompette, et une mèche qui fait « pouf » avant d'exploser pour de bon. Au hasard et dans les ambiances, beaucoup d'effets reçoivent maintenant <b>4 ou 5 couleurs</b>, parfois 7.</p>
+<p><b>Le jeu Sapinova</b> : touche cinq fois le sapin de l'aperçu, ou va dans l'onglet Réglages, Outils et version. En direct (ou en télécommande), ton vrai sapin réagit à la partie : tirs, explosions, vies perdues, victoire. Si le sapin n'est pas en direct, Sapin Studio se ferme pendant que tu joues, sauf si la télécommande ou les plages horaires en ont besoin. Un spectacle gardé dans le sapin continue.</p>
+<p><b>Nouveau en 1.09</b> : des <b>animations plus régulières</b>. L'écran ne demande plus au moteur que ce qui a changé, l'enregistrement des réglages ne bloque plus les images, l'envoi vers les guirlandes passe avant tout le reste, et le ménage de la mémoire se fait une fois par minute, au milieu d'un effet. Les <b>teintes pâles sont plus colorées</b>, surtout les roses, pour bien se distinguer du blanc. En <b>mode télécommande</b>, si l'autre téléphone est introuvable, l'appli l'explique et permet de réessayer ou de quitter ce mode. Chaque image part maintenant <b>à heure fixe</b>, préparée un dixième de seconde à l'avance. Les <b>bords adoucis</b> (onglet Réglages, Luminosité, à décocher pour comparer) font glisser les bandes d'une LED à l'autre. « Tester la fluidité » mesure les vrais envois, et l'aperçu est plus fluide, surtout sur la télécommande.</p>
 <p><b>Nouveau en 1.08</b> : L'appli dérange <b>moins souvent les guirlandes</b> pendant l'animation (vérification une fois par minute) et demande à Android un Wi-Fi plus réactif quand l'écran est allumé, pour limiter les petits à-coups. Les <b>grosses bandes collées</b> (sans espace noir) sortent plus souvent. <b>67 nouvelles harmonies vives</b> (dont des bleus profonds à pleine luminosité) (magenta et turquoise, orange et violet…) : une harmonie sur deux est désormais franche et bien lumineuse.</p>
-<p><b>Nouveau en 1.07</b> : un bloc <b>Luminosité</b> (globale et de nuit) dans l'onglet Guirlandes ; la jauge <b>Images par seconde</b> va de 10 à 60 (30 par défaut) ; un bouton <b>Tester la fluidité</b> dans le Diagnostic ; 30 effets peu réussis sont retirés, et une famille <b>Spéciaux</b> (Compte à rebours, Aurore boréale, Gâteau d'anniversaire, Égaliseur, Cadeaux) n'est jamais tirée au hasard ; les ambiances rapides ont une jauge de <b>scintillements</b> et les scintillements au hasard sont plus nets, souvent blancs ou dorés. Les plages horaires peuvent se chevaucher (la plus lumineuse gagne) et une nouvelle plage arrive sans jour coché ; les boutons ⏮ ⏭ sont toujours visibles ; un <b>compte à rebours automatique</b> se lance le 31 décembre à minuit (bloc Automatismes) ; 30 images par seconde par défaut ; les couleurs du hasard évitent les fonds bleus ternes, les teintes trop proches et le jaune criard. Un <b>minuteur d'extinction</b> (Automatismes) ; la <b>notification</b> a des boutons ⏮ ⏭ 🎲, − et + pour le <b>scintillement</b> (par 10 %), Ouvrir et Arrêter ; la case <b>Télécommande avec cette application</b> fait d'un téléphone la télécommande de l'autre ; la jauge de scintillement des ambiances rapides et du Hasard démarre à <b>50 %</b>. Le hasard et les ambiances piochent d'abord dans plus de 40 <b>harmonies de couleurs</b> (douces, franches, vert-rouge pour Noël) ; les fonds sont éteints ou bien allumés ; les effets à bandes n'ont plus de scintillement en vague ; le bouton de la notification allume ou éteint vraiment le sapin, même hors plage horaire jusqu'au prochain changement de plage (vert quand il est allumé, rouge quand il est éteint, comme le minuteur) sans fermer l'appli.</p>
-<p><b>Nouveau en 1.06</b> : le bouton <b>✨ Ambiance rapide</b> (et la carte qui s'ouvre au lancement) allume le sapin en un tap avec une ambiance — Noël, Nouvel An, Calme, Dynamique, Fête, Aléatoire ou Mode DJ — qui tourne en boucle pendant au moins 5 heures. Les plages horaires choisissent aussi les <b>jours de la semaine</b> et se dupliquent. Une vingtaine d'effets (neige, feu, pluie, ballons, rideau de scène…) ont un choix de <b>direction</b>. Le <b>Tetris</b> est un vrai jeu, joué parfaitement, aux couleurs classiques. Les effets de la famille <b>Musique</b> (qui utilisent le micro) ne sont plus tirés au hasard, sauf si tu les coches. Un <b>Journal</b> (onglet Guirlandes) note les arrêts inattendus de l'appli et les pertes de connexion.</p>
+<p><b>Nouveau en 1.07</b> : un bloc <b>Luminosité</b> (globale et de nuit) dans l'onglet Réglages ; la jauge <b>Images par seconde</b> va de 10 à 60 (30 par défaut) ; un bouton <b>Tester la fluidité</b> dans le Diagnostic ; 30 effets peu réussis sont retirés, et une famille <b>Spéciaux</b> (Compte à rebours, Aurore boréale, Gâteau d'anniversaire, Égaliseur, Cadeaux) n'est jamais tirée au hasard ; les ambiances rapides ont une jauge de <b>scintillements</b> et les scintillements au hasard sont plus nets, souvent blancs ou dorés. Les plages horaires peuvent se chevaucher (la plus lumineuse gagne) et une nouvelle plage arrive sans jour coché ; les boutons ⏮ ⏭ sont toujours visibles ; un <b>compte à rebours automatique</b> se lance le 31 décembre à minuit (bloc Automatismes) ; 30 images par seconde par défaut ; les couleurs du hasard évitent les fonds bleus ternes, les teintes trop proches et le jaune criard. Un <b>minuteur d'extinction</b> (Automatismes) ; la <b>notification</b> a des boutons ⏮ ⏭ 🎲, − et + pour le <b>scintillement</b> (par 10 %), Ouvrir et Arrêter ; la case <b>Télécommande avec cette application</b> fait d'un téléphone la télécommande de l'autre ; la jauge de scintillement des ambiances rapides et du Hasard démarre à <b>50 %</b>. Le hasard et les ambiances piochent d'abord dans plus de 40 <b>harmonies de couleurs</b> (douces, franches, vert-rouge pour Noël) ; les fonds sont éteints ou bien allumés ; les effets à bandes n'ont plus de scintillement en vague ; le bouton de la notification allume ou éteint vraiment le sapin, même hors plage horaire jusqu'au prochain changement de plage (vert quand il est allumé, rouge quand il est éteint, comme le minuteur) sans fermer l'appli.</p>
+<p><b>Nouveau en 1.06</b> : le bouton <b>✨ Ambiance rapide</b> (et la carte qui s'ouvre au lancement) allume le sapin en un tap avec une ambiance — Noël, Nouvel An, Calme, Dynamique, Fête, Aléatoire ou Mode DJ — qui tourne en boucle pendant au moins 5 heures. Les plages horaires choisissent aussi les <b>jours de la semaine</b> et se dupliquent. Une vingtaine d'effets (neige, feu, pluie, ballons, rideau de scène…) ont un choix de <b>direction</b>. Le <b>Tetris</b> est un vrai jeu, joué parfaitement, aux couleurs classiques. Les effets de la famille <b>Musique</b> (qui utilisent le micro) ne sont plus tirés au hasard, sauf si tu les coches. Un <b>Journal</b> (onglet Réglages) note les arrêts inattendus de l'appli et les pertes de connexion.</p>
 <p><b>Pour que le téléphone ne coupe pas l'appli</b> : verrouille-la dans la liste des applis récentes (touche l'icône de l'appli puis <b>Garder ouvert</b>, ou le cadenas), ajoute-la aux applis qui ne se mettent jamais en veille (Samsung : Batterie, Limites d'utilisation en arrière-plan) et règle la batterie de l'appli sur <b>Non restreinte</b>. Cela réduit beaucoup les coupures sans toujours les supprimer : le Journal te dira si l'appli a été arrêtée.</p>
 <h3>Important : le show est envoyé en direct</h3>
-<p>Sapin Studio envoie le show image par image à la guirlande : rien n'est enregistré dans la mémoire de la guirlande. Le téléphone doit donc rester allumé, avec l'appli lancée et sur le même Wi-Fi que la guirlande. S'il s'arrête ou perd le Wi-Fi, la guirlande se fige sur la dernière image, puis peut revenir à son propre mode enregistré dans l'appli Twinkly (ce n'est pas garanti).</p>
+<p>En direct, Sapin Studio envoie le show image par image à la guirlande : rien n'est enregistré dans la mémoire de la guirlande. Le téléphone doit donc rester allumé, avec l'appli lancée et sur le même Wi-Fi que la guirlande. S'il s'arrête ou perd le Wi-Fi, la guirlande se fige sur la dernière image, puis peut revenir à son propre mode enregistré dans l'appli Twinkly (ce n'est pas garanti). Seule exception : le <b>Spectacle dans le sapin</b>, que les guirlandes jouent sans téléphone.</p>
 <h3>Si ça ne marche pas</h3>
-<p><b>Saccades ou « Guirlande injoignable »</b> : rapproche-toi du routeur, ferme l'appli Twinkly, et regarde la carte Diagnostic (onglet Guirlandes). <b>Effets qui ne suivent pas le sapin</b> : refais la cartographie 3D dans l'appli Twinkly. <b>Pas de réaction à la musique</b> : vérifie l'autorisation du micro, rapproche le téléphone de l'enceinte, augmente la sensibilité.</p>
+<p><b>Saccades ou « Guirlande injoignable »</b> : rapproche-toi du routeur, ferme l'appli Twinkly, et regarde la carte Diagnostic (onglet Réglages, Outils et version). <b>Effets qui ne suivent pas le sapin</b> : refais la cartographie 3D dans l'appli Twinkly. <b>Pas de réaction à la musique</b> : vérifie l'autorisation du micro, rapproche le téléphone de l'enceinte, augmente la sensibilité.</p>
 <h3>Santé</h3>
 <p>Les effets très rapides (Stroboscope, flashs, mode DJ) peuvent gêner les personnes photosensibles ou épileptiques. Les réglages sont enregistrés automatiquement.</p>
 </div>
 <div data-l="en"><h2>Welcome to Sapin Studio</h2>
 <p>Sapin Studio drives your Twinkly lights from this phone, with 3D effects that follow the real shape of your tree. Everything stays on your Wi-Fi: no account, no cloud.</p>
 <h3>Quick start</h3>
-<p>1. <b>Garlands</b> tab → <b>Search for my garlands</b>. 2. Tap the big red <b>Turn on the tree</b> button. 3. Pick an effect in the <b>Effects</b> tab, or let <b>Random</b> do it.</p>
+<p>1. <b>Settings</b> tab → <b>Search for my garlands</b>. 2. Tap the big red <b>Turn on the tree</b> button. 3. Pick an effect in the <b>Effects</b> tab, or create a random list in <b>Live</b>.</p>
+<p><b>The tabs</b>: <b>Effects</b> (<b>Choose</b> for the effect, <b>Adjust</b> for colours, sliders and layers), <b>My effects</b>, <b>Live</b>, <b>In the tree</b>, <b>Music</b> and <b>Settings</b>. <b>Live</b> 📱: played by the phone, the app must stay open. <b>In the tree</b> 🎄: played by the tree alone, you can close the app.</p>
 <h3>In the viewer (top of the screen)</h3>
 <p><b>❓ Help</b> opens this page. <b>🌐</b> changes the language. Under the preview, the <b>Now playing</b> line shows the name of the effect on display. As long as the red button is not green, you only see the preview on the phone: the real tree is not driven yet.</p>
 <h3>1. Connect your lights</h3>
 <p>First set your lights up once with the official Twinkly app (Wi-Fi connection, and the 3D mapping of the tree so effects follow its shape). Then: phone on the <b>same Wi-Fi</b> as the lights, Twinkly app <b>closed</b>, then <b>Search for my garlands</b> (up to 20 seconds). Several garlands are combined into one tree.</p>
 <p>Nothing found? Make sure it isn't a “guest” Wi-Fi and the lights are powered. Some routers block discovery: type the lights' IP address (shown in your router's device list) in the <b>or IP address</b> field, then <b>Add</b>. You can flip top/bottom or front/back if the tree is upside down.</p>
 <h3>2. Effects</h3>
-<p>Tap an effect to try it. Families and ★ Favorites filter the list. You can <b>stack layers</b> and choose how they <b>blend</b>. For each effect: <b>colors</b> (+ to add one, black allowed, at least 2 for gradients), <b>sliders</b>, <b>starting point</b>, <b>orientation</b>, <b>background</b>, and <b>Added sparkles</b> (flashing dots, any color). 🎲 gives a random setup. <b>⭐ Save</b> keeps the effect with all its settings in My effects. Scroll with your finger on the right edge: that area is free of sliders so you don't move one by accident.</p>
-<h3>3. Random</h3>
-<p>Tick the families (or effect by effect, with All / None) to draw from. The gauges set the share of sparkles, the calm or lively mood and the transitions. <b>One random effect</b> creates a single one; <b>Create and start</b> builds a whole playlist (up to 300 effects).</p>
-<h3>4. My effects and List</h3>
-<p><b>My effects</b> holds what you saved. ☆ = general favorite, 🎵 = favorite reserved for music; both can be used in Random and in DJ mode. <b>List</b>: Start, Previous / Next, duration of each effect (or the same for all), transitions, shuffle, loop, and saving the list.</p>
+<p>Tap an effect to try it. <b>All</b> shows the effects without the musical ones, <b>Music effects</b> those that follow the sound; ★ Favorites and 🎵 Music favorites also filter the list. You can <b>stack layers</b> and choose how they <b>blend</b>. For each effect: <b>colors</b> (+ to add one, black allowed, at least 2 for gradients), <b>sliders</b>, <b>starting point</b>, <b>orientation</b>, <b>background</b>, and <b>Added sparkles</b> (flashing dots, any color). 🎲 gives a random setup. <b>💾 Save</b> keeps the effect with all its settings in My effects. Scroll with your finger on the right edge: that area is free of sliders so you don't move one by accident.</p>
+<h3>3. Random lists</h3>
+<p><b>Live</b> tab, <b>Create a random list</b>. Tick the families (or effect by effect, with All / None) to draw from. The gauges set the share of sparkles, the calm or lively mood and the transitions. <b>One random effect</b> creates a single one; <b>Create and start</b> builds a whole playlist (up to 300 effects).</p>
+<h3>4. My effects, Live and In the tree</h3>
+<p><b>My effects</b> holds what you saved. To keep the effect being played, with its colors and settings, tap <b>💾</b> at the top, next to its name: it works in every tab, during a list or in DJ mode. ☆ = general favorite, 🎵 = favorite reserved for music; both can be used in random lists and in DJ mode. <b>Live</b>: Start, Previous / Next, duration of each effect (or the same for all), transitions, shuffle, loop, and saving the list.</p>
+<p><b>Shorter screens</b>: in the list, the show and My effects, each effect fits on one line; tap it (or <b>⋯</b>) for its settings. <b>✏️ Rename</b> changes the name of a saved effect or of one in the show. A <b>?</b> opens the explanation of a setting.</p>
+<p><b>Show stored in the tree</b> (In the tree tab): add the current effect or those in <b>My effects</b> (keep them first with <b>💾</b>, at the top), choose the loop length and how long each one plays, then <b>Save to the tree</b>. A <b>transition</b> to the next effect is optional; it takes one film in the memory, like an effect. The garlands then play by themselves: you can close the app. <b>Start</b> and <b>Stop the show</b> also work later, and <b>Clear the memory</b> empties the garlands, including effects from the Twinkly app. The Twinkly app may not list this show. An effect that builds up always plays whole turns: the loop and the playing time are adjusted as close as possible to your choice, so it is never cut in the middle. <b>🎲 Random show</b> fills the list from <b>My effects</b> only: you need at least one, and a ☆ Favorite star is not enough. It draws without exceeding the maximum length or the garlands' memory, whose maximum is shown. The shorter the loops, the more of them fit. You can ask for as many effects as possible or a set number; loops are shortened if needed. The garlands play only a certain number of films in a row: in <b>Memory and limits</b>, <b>Measure the memory</b> finds it (the whole memory is erased). If a transfer is refused, the app says what blocked it and offers to keep what went through. These loops do not react to music, and the app's schedules do not control them. If the memory is full, the app asks before erasing effects stored by the Twinkly app. <b>My shows</b> keeps several shows with their names; they are also in the full backup. When the tree plays by itself, the big button at the top says so, and a tap takes over live again.</p>
+<p><b>Close the app completely</b> (bottom of the Settings tab) stops everything: engine, notification and schedules. Only a show stored in the tree keeps playing. The expanded notification also has a <b>Close the app completely</b> button (in French).</p>
+<p><b>Tree timer</b> (In the tree tab): one time to turn on and one to turn off, the same every day, kept in the garlands. It works even with the app closed, for the stored show. The schedules in the Settings tab are for live effects, with the app open. <b>Adjust all effects</b> changes the loop, the duration and the transition in one go.</p>
 <h3>5. Music and DJ mode</h3>
 <p>The microphone turns on by itself (allow it the first time) when you start DJ mode or a Music-family effect: the phone listens to the speaker, so put it right next to it. Music-family effects follow the beat. <b>DJ mode</b> picks effects by itself from volume and tempo, with three simple gauges (speed, brightness, average effect duration from 5 to 90 seconds; the change happens on a big bass or drop); lower the <b>Sensitivity</b> if everything goes wild, raise it if nothing moves.</p>
 <p><b>DJ mode</b> turns the microphone on by itself and turns it off when you stop it; the <b>Sensitivity</b> setting is right under the button.</p>
@@ -8468,36 +13170,44 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• Or a <b>Play Store app</b> that keeps the screen on.</p>
 <p>Keep the phone plugged in. If the music stops when the screen locks, allow Sapin Studio to run without restrictions in the battery settings.</p>
 <h3>6. Schedule and night mode</h3>
-<p>In the <b>Garlands</b> tab, the <b>Schedule</b> card programs your tree. Add slots “from this time to that time” in <b>Day</b> mode (normal brightness) or <b>Night</b> mode (brightness set with <b>Night brightness</b>). Outside all slots, the tree is off. Example: 07:00–23:00 Day → the tree turns on at 7 am and off at 11 pm; add 23:00–07:00 Night for a soft night light. Slots that cross midnight are fine. The phone must stay on and plugged in, with the app running.</p>
-<p><b>Remote control</b>: in the <b>Garlands</b> tab, turn on <b>Remote control</b> and choose a 4-digit code. On another device on the same Wi-Fi (iPhone, tablet, computer), open the displayed address in the browser and type the code. The Android phone stays the engine: it must stay on with the app open (and it is the one listening to the music in DJ mode). Only turn this on for a Wi-Fi you trust. At the bottom of the tab you can see the <b>version</b> and a button to <b>check for updates</b>.</p>
-<p><b>What's new</b>: the <b>Collapse</b> button under the preview folds it and stops it to save battery. The <b>Effect</b>, <b>Settings</b> and <b>Sparkles</b> blocks fold with a tap. <b>Sparkles</b> have several colors (mixed or one after another), a style (random, sweep, wave, pulses) and a softness slider. Each <b>time slot</b> picks Day or Night and starts the playlist, DJ mode or nothing more; slots cannot overlap and the list resumes where it stopped. The list's total duration is shown, and the <b>Effects and lists</b> card (Garlands tab) exports or imports your favorites and lists as a file.</p>
-<p><b>Also</b>: <b>Solid color</b> shows one or more colors without moving (breathing slider at 0). Each effect has its own <b>brightness</b>: lower it so sparkles stand out. The <b>Liquid hourglass</b> flows from the middle, as a stream or drops. In the Garlands tab: <b>Turn on automatically at startup</b>, <b>Full backup</b> and the <b>GIF generator</b>. Lists can hold up to 1000 effects, and a garland that disconnects is reconnected by itself.</p>
+<p>In the <b>Settings</b> tab, the <b>Schedule</b> card programs your tree. Add slots “from this time to that time” in <b>Day</b> mode (normal brightness) or <b>Night</b> mode (brightness set with <b>Night brightness</b>). Outside all slots, the tree is off. Example: 07:00–23:00 Day → the tree turns on at 7 am and off at 11 pm; add 23:00–07:00 Night for a soft night light. Slots that cross midnight are fine. The phone must stay on and plugged in, with the app running.</p>
+<p><b>Remote control</b>: in the <b>Settings</b> tab, turn on <b>Remote control</b> and choose a 4-digit code. On another device on the same Wi-Fi (iPhone, tablet, computer), open the displayed address in the browser and type the code. The Android phone stays the engine: it must stay on with the app open (and it is the one listening to the music in DJ mode). Only turn this on for a Wi-Fi you trust. At the bottom of the tab you can see the <b>version</b> and a button to <b>check for updates</b>.</p>
+<p><b>What's new</b>: the <b>Collapse</b> button under the preview folds it and stops it to save battery. The <b>Effect</b>, <b>Settings</b> and <b>Sparkles</b> blocks fold with a tap. <b>Sparkles</b> have several colors (mixed or one after another), a <b>custom color</b> with the + button, a style (random, sweep, wave, pulses) and a softness slider. Each <b>time slot</b> picks Day or Night and starts the playlist, DJ mode or nothing more; if two slots overlap, the brighter one wins, and the list resumes where it stopped. The list's total duration is shown, and the <b>Effects and lists</b> card (Settings tab) exports or imports your favorites and lists as a file.</p>
+<p><b>Also</b>: <b>Solid color</b> shows one or more colors without moving (breathing slider at 0). Each effect has its own <b>brightness</b>: lower it so sparkles stand out. The <b>Liquid hourglass</b> flows from the middle, as a stream or drops. In the Settings tab: <b>Turn on automatically at startup</b>, <b>Full backup</b> and the <b>GIF generator</b>. Lists can hold up to 1000 effects, and a garland that disconnects is reconnected by itself.</p>
+<p><b>New in 1.10</b>: <b>54 new effects</b> in the “3D magic” family, drawn in the volume of the tree: dragon, planets, portal, phoenix, wand, treetop star, frost, fairy ballet, and effects that build themselves (ribbon, web, tower, carousel). The latest ones use big masses: rocket, giant pendulum, tide, avalanche, spring. The <b>Colour intensity</b> slider (Settings tab, Brightness) removes the white hidden in pale colours, even for saved lists and favourites. Overlapping lights keep their colour instead of turning white. <b>Also in 3D</b>: Christmas train, swarm of stars, and 25 new vivid colour mixes. <b>Fewer stutters</b>: no other task can slip in between the parts of a frame any more. The frame rate is <b>automatic</b>, just below what your garlands announce: the frames per second slider is gone. Also: Christmas costumes, Christmas jumper, snowy tree, giant candle, giant lollipop. And two pranksters: a tipsy tree, and a fuse that goes “pop” before the real explosion. In random picks and moods, many effects now get <b>4 or 5 colours</b>, sometimes 7.</p>
+<p><b>The Sapinova game</b>: tap the tree in the preview five times, or go to the Settings tab, Tools and version. When live (or used as a remote control), your real tree reacts to the game: shots, bursts, lost lives, victory. If the tree is not live, Sapin Studio closes while you play, unless remote access or the schedule needs it. A show stored in the tree keeps playing.</p>
+<p><b>New in 1.09</b>: <b>steadier animations</b>. The screen now asks the engine only for what changed, saving settings no longer holds up the frames, sending to the garlands comes before everything else, and memory clean-up runs once a minute, in the middle of an effect. <b>Pale shades have more colour</b>, pinks above all, so they stand out from white. In <b>remote control mode</b>, if the other phone cannot be found, the app says so and lets you try again or leave this mode. Every frame now leaves <b>exactly on time</b>, prepared a tenth of a second ahead. <b>Soft edges</b> (Settings tab, Brightness, untick to compare) make bands glide from one LED to the next. The smoothness test measures what is really sent, and the preview is smoother, above all on the remote control.</p>
 <p><b>New in 1.08</b>: The app <b>interrupts the garlands less often</b> while animating (one check per minute) and asks Android for more responsive Wi-Fi while the screen is on, to reduce small jerks. <b>Thick touching bands</b> (no black gaps) come up more often. <b>67 new vivid colour harmonies</b> (including deep blues at full brightness) (magenta with turquoise, orange with purple…): half of the random picks are now bold and bright.</p>
-<p><b>New in 1.07</b>: a <b>Brightness</b> block (global and night) in the Garlands tab; the <b>Frames per second</b> slider goes from 10 to 60 (30 by default); a <b>Test smoothness</b> button in Diagnostics; 30 weaker effects are removed, and a <b>Specials</b> family (Countdown, Northern lights, Birthday cake, Equalizer, Gifts) is never picked at random; quick moods have a <b>twinkle</b> slider and random twinkles are sharper, often white or gold. Schedule slots can overlap (the brighter one wins) and a new slot starts with no day ticked; the ⏮ ⏭ buttons are always visible; an <b>automatic countdown</b> runs on December 31 at midnight (Automations block); 30 frames per second by default; random colors avoid dull blue backgrounds, near-identical shades and flashy yellow. A <b>sleep timer</b> (Automations); the <b>notification</b> has ⏮ ⏭ 🎲 buttons, − and + for the <b>sparkle</b> level (steps of 10 %), Open and Stop; the <b>Use this app as a remote control</b> box turns one phone into the remote of the other; the sparkle gauge of the quick moods and of Random starts at <b>50 %</b>. Random and the quick moods now mostly draw from over 40 <b>color harmonies</b> (soft, bold, green and red for Christmas); backgrounds are either off or clearly lit; band effects no longer get wave sparkles; the notification button really turns the tree on or off, even outside schedule slots until the next slot change (green when lit, red when off, like the sleep timer) without closing the app.</p>
-<p><b>New in 1.06</b>: the <b>✨ Quick mood</b> button (and the card that opens at launch) turns the tree on in one tap with a mood — Christmas, New Year, Calm, Lively, Party, Random or DJ mode — that loops for at least 5 hours. Schedule slots also pick the <b>days of the week</b> and can be duplicated. About twenty effects (snow, fire, rain, balloons, stage curtain…) have a <b>direction</b> choice. <b>Tetris</b> is a real game, played perfectly, in classic colors. Effects of the <b>Music</b> family (which use the microphone) are no longer drawn at random unless you tick them. A <b>Log</b> (Garlands tab) records unexpected stops of the app and lost connections.</p>
+<p><b>New in 1.07</b>: a <b>Brightness</b> block (global and night) in the Settings tab; the <b>Frames per second</b> slider goes from 10 to 60 (30 by default); a <b>Test smoothness</b> button in Diagnostics; 30 weaker effects are removed, and a <b>Specials</b> family (Countdown, Northern lights, Birthday cake, Equalizer, Gifts) is never picked at random; quick moods have a <b>twinkle</b> slider and random twinkles are sharper, often white or gold. Schedule slots can overlap (the brighter one wins) and a new slot starts with no day ticked; the ⏮ ⏭ buttons are always visible; an <b>automatic countdown</b> runs on December 31 at midnight (Automations block); 30 frames per second by default; random colors avoid dull blue backgrounds, near-identical shades and flashy yellow. A <b>sleep timer</b> (Automations); the <b>notification</b> has ⏮ ⏭ 🎲 buttons, − and + for the <b>sparkle</b> level (steps of 10 %), Open and Stop; the <b>Use this app as a remote control</b> box turns one phone into the remote of the other; the sparkle gauge of the quick moods and of Random starts at <b>50 %</b>. Random and the quick moods now mostly draw from over 40 <b>color harmonies</b> (soft, bold, green and red for Christmas); backgrounds are either off or clearly lit; band effects no longer get wave sparkles; the notification button really turns the tree on or off, even outside schedule slots until the next slot change (green when lit, red when off, like the sleep timer) without closing the app.</p>
+<p><b>New in 1.06</b>: the <b>✨ Quick mood</b> button (and the card that opens at launch) turns the tree on in one tap with a mood — Christmas, New Year, Calm, Lively, Party, Random or DJ mode — that loops for at least 5 hours. Schedule slots also pick the <b>days of the week</b> and can be duplicated. About twenty effects (snow, fire, rain, balloons, stage curtain…) have a <b>direction</b> choice. <b>Tetris</b> is a real game, played perfectly, in classic colors. Effects of the <b>Music</b> family (which use the microphone) are no longer drawn at random unless you tick them. A <b>Log</b> (Settings tab) records unexpected stops of the app and lost connections.</p>
 <p><b>To stop the phone from killing the app</b>: lock it in the recent apps list (tap the app icon then <b>Keep open</b>, or the padlock), add it to the apps that never go to sleep (Samsung: Battery, Background usage limits) and set the app's battery to <b>Unrestricted</b>. This greatly reduces stops without always removing them: the Log will tell you if the app was stopped.</p>
 <h3>Important: the show is streamed live</h3>
-<p>Sapin Studio sends the show frame by frame to the lights: nothing is stored in the lights' memory. The phone must therefore stay on, with the app running and on the same Wi-Fi as the lights. If it stops or loses the Wi-Fi, the lights freeze on the last frame, then may go back to their own mode saved in the Twinkly app (this is not guaranteed).</p>
+<p>In live mode, Sapin Studio sends the show frame by frame to the lights: nothing is stored in the lights' memory. The phone must therefore stay on, with the app running and on the same Wi-Fi as the lights. If it stops or loses the Wi-Fi, the lights freeze on the last frame, then may go back to their own mode saved in the Twinkly app (this is not guaranteed). The only exception is the <b>Show stored in the tree</b>, which the lights play without a phone.</p>
 <h3>If something goes wrong</h3>
-<p><b>Stutter or “Garland unreachable”</b>: move closer to the router, close the Twinkly app, and check the Diagnostic card (Garlands tab). <b>Effects don't follow the tree</b>: redo the 3D mapping in the Twinkly app. <b>No reaction to music</b>: check the microphone permission, move the phone closer to the speaker, raise the sensitivity.</p>
+<p><b>Stutter or “Garland unreachable”</b>: move closer to the router, close the Twinkly app, and check the Diagnostic card (Settings tab, Tools and version). <b>Effects don't follow the tree</b>: redo the 3D mapping in the Twinkly app. <b>No reaction to music</b>: check the microphone permission, move the phone closer to the speaker, raise the sensitivity.</p>
 <h3>Health</h3>
 <p>Very fast effects (Strobe, flashes, DJ mode) can bother people who are photosensitive or epileptic. Settings are saved automatically.</p>
 </div>
 <div data-l="es"><h2>Bienvenido a Sapin Studio</h2>
 <p>Sapin Studio controla tu guirnalda Twinkly desde este teléfono, con efectos 3D que siguen la forma real de tu árbol. Todo se queda en tu Wi-Fi: sin cuenta, sin nube.</p>
 <h3>Inicio rápido</h3>
-<p>1. Pestaña <b>Guirnaldas</b> → <b>Buscar mis guirnaldas</b>. 2. Toca el gran botón rojo <b>Encender en el árbol</b>. 3. Elige un efecto en la pestaña <b>Efectos</b>, o deja que el <b>Azar</b> lo haga.</p>
+<p>1. Pestaña <b>Ajustes</b> → <b>Buscar mis guirnaldas</b>. 2. Toca el gran botón rojo <b>Encender el árbol</b>. 3. Elige un efecto en la pestaña <b>Efectos</b>, o crea una lista al azar en <b>En directo</b>.</p>
+<p><b>Las pestañas</b>: <b>Efectos</b> (<b>Elegir</b> para el efecto, <b>Ajustar</b> para los colores, los controles y las capas), <b>Mis efectos</b>, <b>En directo</b>, <b>En el árbol</b>, <b>Música</b> y <b>Ajustes</b>. <b>En directo</b> 📱: lo reproduce el teléfono, la app debe seguir abierta. <b>En el árbol</b> 🎄: lo reproduce el árbol solo, puedes cerrar la app.</p>
 <h3>En el visor (arriba)</h3>
 <p><b>❓ Ayuda</b> abre esta página. <b>🌐</b> cambia el idioma. Debajo de la vista previa, la línea <b>En reproducción</b> muestra el nombre del efecto. Mientras el botón rojo no sea verde, solo ves la vista previa en el teléfono: el árbol real aún no se controla.</p>
 <h3>1. Conectar la guirnalda</h3>
 <p>Primero configura tu guirnalda una vez con la app oficial de Twinkly (conexión Wi-Fi y el mapeo 3D del árbol para que los efectos sigan su forma). Después: teléfono en la <b>misma red Wi-Fi</b> que la guirnalda, app Twinkly <b>cerrada</b>, y <b>Buscar mis guirnaldas</b> (hasta 20 segundos). Varias guirnaldas se unen en un solo árbol.</p>
 <p>¿No encuentra nada? Comprueba que no sea una red Wi-Fi de «invitados» y que la guirnalda esté enchufada. Algunos routers bloquean la búsqueda: escribe entonces la dirección IP de la guirnalda (aparece en la lista de dispositivos de tu router) en el campo <b>o dirección IP</b> y pulsa <b>Añadir</b>. Puedes invertir arriba/abajo o delante/detrás si el árbol está al revés.</p>
 <h3>2. Efectos</h3>
-<p>Toca un efecto para probarlo. Las familias y ★ Favoritos filtran la lista. Puedes <b>superponer capas</b> y elegir su <b>mezcla</b>. Para cada efecto: <b>colores</b> (+ para añadir, el negro está permitido, mínimo 2 para los degradados), <b>controles deslizantes</b>, <b>punto de partida</b>, <b>orientación</b>, <b>fondo</b> y <b>Destellos añadidos</b> (puntos que centellean, del color que quieras). 🎲 da un ajuste aleatorio. <b>⭐ Guardar</b> conserva el efecto con todos sus ajustes en Mis efectos. Desplázate por el borde derecho: esa zona no tiene controles, así no mueves uno sin querer.</p>
-<h3>3. Azar</h3>
-<p>Marca las familias (o efecto por efecto, con Todos / Ninguno) entre las que elegir. Los indicadores regulan la proporción de destellos, el ambiente calmado o dinámico y las transiciones. <b>Un efecto al azar</b> crea uno solo; <b>Crear y reproducir</b> genera una lista completa (hasta 300 efectos).</p>
-<h3>4. Mis efectos y Lista</h3>
-<p><b>Mis efectos</b> reúne lo que has guardado. ☆ = favorito general, 🎵 = favorito reservado a la música; ambos se pueden usar en Azar y en el modo DJ. <b>Lista</b>: Iniciar, Anterior / Siguiente, duración de cada efecto (o la misma para todos), transiciones, mezclar, en bucle y guardar la lista.</p>
+<p>Toca un efecto para probarlo. <b>Todos</b> muestra los efectos sin los musicales, <b>Efectos musicales</b> los que siguen el sonido; ★ Favoritos y 🎵 Favoritos de música también filtran la lista. Puedes <b>superponer capas</b> y elegir su <b>mezcla</b>. Para cada efecto: <b>colores</b> (+ para añadir, el negro está permitido, mínimo 2 para los degradados), <b>controles deslizantes</b>, <b>punto de partida</b>, <b>orientación</b>, <b>fondo</b> y <b>Destellos añadidos</b> (puntos que centellean, del color que quieras). 🎲 da un ajuste aleatorio. <b>💾 Guardar</b> conserva el efecto con todos sus ajustes en Mis efectos. Desplázate por el borde derecho: esa zona no tiene controles, así no mueves uno sin querer.</p>
+<h3>3. Listas al azar</h3>
+<p>Pestaña <b>En directo</b>, <b>Crear una lista al azar</b>. Marca las familias (o efecto por efecto, con Todos / Ninguno) entre las que elegir. Los indicadores regulan la proporción de destellos, el ambiente calmado o dinámico y las transiciones. <b>Un efecto al azar</b> crea uno solo; <b>Crear y reproducir</b> genera una lista completa (hasta 300 efectos).</p>
+<h3>4. Mis efectos, En directo y En el árbol</h3>
+<p><b>Mis efectos</b> reúne lo que has guardado. Para conservar el efecto que se está mostrando, con sus colores y ajustes, toca <b>💾</b> arriba, junto a su nombre: funciona en todas las pestañas, durante una lista o en modo DJ. ☆ = favorito general, 🎵 = favorito reservado a la música; ambos se pueden usar en las listas al azar y en el modo DJ. <b>En directo</b>: Iniciar, Anterior / Siguiente, duración de cada efecto (o la misma para todos), transiciones, mezclar, en bucle y guardar la lista.</p>
+<p><b>Pantallas más cortas</b>: en la lista, el espectáculo y Mis efectos, cada efecto ocupa una línea; tócala (o <b>⋯</b>) para ver sus ajustes. <b>✏️ Renombrar</b> cambia el nombre de un efecto guardado o del espectáculo. Un <b>?</b> abre la explicación de un ajuste.</p>
+<p><b>Espectáculo guardado en el árbol</b> (pestaña En el árbol): añade el efecto actual o los de <b>Mis efectos</b> (guárdalos antes con <b>💾</b>, arriba), elige la duración del bucle y cuánto dura cada uno, y pulsa <b>Guardar en el árbol</b>. La <b>transición</b> al efecto siguiente es opcional; ocupa una película en la memoria, como un efecto. Las guirnaldas lo reproducen solas: puedes cerrar la app. <b>Iniciar</b> y <b>Detener el espectáculo</b> también funcionan más tarde, y <b>Borrar la memoria</b> vacía las guirnaldas, incluidos los efectos de la app Twinkly. Puede que la app Twinkly no muestre este espectáculo. Un efecto que se construye siempre hace vueltas completas: el bucle y la duración se ajustan lo más cerca posible de tu elección, para no cortarlo a la mitad. <b>🎲 Espectáculo al azar</b> llena la lista solo con <b>Mis efectos</b>: hace falta al menos uno, y una estrella ☆ Favorito no basta. Elige sin superar la duración máxima ni la memoria de las guirnaldas, cuyo máximo se muestra. Cuanto más cortos los bucles, más caben. Puedes pedir el máximo de efectos o un número exacto; si hace falta, los bucles se acortan. Las guirnaldas reproducen solo cierto número de películas seguidas: en <b>Memoria y límites</b>, <b>Medir la memoria</b> lo busca (se borra toda la memoria). Si se rechaza un envío, la app dice qué lo bloqueó y propone guardar lo que pasó. Estos bucles no reaccionan a la música y los horarios de la app no los controlan. Si la memoria está llena, la app pregunta antes de borrar los efectos de la app Twinkly. <b>Mis espectáculos</b> guarda varios espectáculos con su nombre; también están en la copia completa. Cuando el árbol funciona solo, el botón grande de arriba lo indica y un toque retoma el directo.</p>
+<p><b>Cerrar la app por completo</b> (al final de la pestaña Ajustes) detiene todo: motor, notificación y horarios. Solo sigue un espectáculo guardado en el árbol. La notificación desplegada también tiene un botón para cerrar la app por completo (en francés).</p>
+<p><b>Temporizador del árbol</b> (pestaña En el árbol): una hora de encendido y una de apagado, las mismas todos los días, guardadas en las guirnaldas. Funciona incluso con la app cerrada, para el espectáculo. Los horarios de la pestaña Ajustes sirven para el directo, con la app abierta. <b>Ajustar todos los efectos</b> cambia de una vez el bucle, la duración y la transición.</p>
 <h3>5. Música y modo DJ</h3>
 <p>El micrófono se activa solo (permítelo la primera vez) al iniciar el modo DJ o un efecto de la familia Música: el teléfono escucha el altavoz, así que ponlo muy cerca. Los efectos de la familia Música siguen el ritmo. El <b>modo DJ</b> elige los efectos por sí solo según el volumen y el tempo, con tres indicadores simples (velocidad, brillo, duración media de un efecto de 5 a 90 segundos; el cambio se hace con un bajo fuerte o un drop); baja la <b>Sensibilidad</b> si todo se desboca, súbela si nada se mueve.</p>
 <p>El <b>modo DJ</b> activa el micrófono solo y lo apaga al detenerlo; el ajuste de <b>Sensibilidad</b> está justo debajo del botón.</p>
@@ -8506,36 +13216,44 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• O una <b>app de Play Store</b> que mantenga la pantalla encendida.</p>
 <p>Deja el teléfono enchufado. Si la música se detiene al bloquearse la pantalla, permite que Sapin Studio funcione sin restricciones en los ajustes de batería.</p>
 <h3>6. Horarios y modo noche</h3>
-<p>En la pestaña <b>Guirnaldas</b>, la tarjeta <b>Horarios</b> programa tu árbol. Añade franjas «de tal hora a tal hora» en modo <b>Día</b> (brillo normal) o <b>Noche</b> (brillo ajustable con <b>Brillo nocturno</b>). Fuera de todas las franjas, el árbol está apagado. Ejemplo: 07:00–23:00 Día → el árbol se enciende a las 7 y se apaga a las 23; añade 23:00–07:00 Noche para una luz suave nocturna. Se admiten franjas que pasan de medianoche. El teléfono debe seguir encendido y enchufado, con la app abierta.</p>
-<p><b>Mando a distancia</b>: en la pestaña <b>Guirnaldas</b>, activa <b>Mando a distancia</b> y elige un código de 4 cifras. En otro dispositivo de la misma Wi-Fi (iPhone, tableta, ordenador), abre en el navegador la dirección mostrada y escribe el código. El teléfono Android sigue siendo el motor: debe seguir encendido con la app abierta (y es el que escucha la música en modo DJ). Actívalo solo en una Wi-Fi de confianza. Al final de la pestaña verás la <b>versión</b> y un botón para <b>buscar actualizaciones</b>.</p>
-<p><b>Novedades</b>: el botón <b>Reducir</b> bajo la vista previa la pliega y la detiene para ahorrar batería. Los bloques <b>Efecto</b>, <b>Ajustes</b> y <b>Destellos</b> se pliegan con un toque. Los <b>destellos</b> tienen varios colores (mezclados o uno tras otro), un estilo (al azar, barrido, ola, pulsos) y un control de suavidad. Cada <b>franja horaria</b> elige Día o Noche y lanza la lista de reproducción, el modo DJ o nada más; las franjas no pueden solaparse y la lista continúa donde se detuvo. Se muestra la duración total de la lista, y la tarjeta <b>Efectos y listas</b> (pestaña Guirnaldas) exporta o importa tus favoritos y listas en un archivo.</p>
-<p><b>También</b>: <b>Color fijo</b> muestra uno o varios colores sin moverse (respiración a 0). Cada efecto tiene su <b>brillo</b>: bájalo para que los destellos resalten. El <b>Reloj de arena líquido</b> fluye desde el centro, en hilo o en gotas. En la pestaña Guirnaldas: <b>Encender automáticamente al iniciar</b>, <b>Copia de seguridad completa</b> y <b>Generador de GIF</b>. Las listas admiten hasta 1000 efectos y una guirnalda desconectada se reconecta sola.</p>
+<p>En la pestaña <b>Ajustes</b>, la tarjeta <b>Horarios</b> programa tu árbol. Añade franjas «de tal hora a tal hora» en modo <b>Día</b> (brillo normal) o <b>Noche</b> (brillo ajustable con <b>Brillo nocturno</b>). Fuera de todas las franjas, el árbol está apagado. Ejemplo: 07:00–23:00 Día → el árbol se enciende a las 7 y se apaga a las 23; añade 23:00–07:00 Noche para una luz suave nocturna. Se admiten franjas que pasan de medianoche. El teléfono debe seguir encendido y enchufado, con la app abierta.</p>
+<p><b>Mando a distancia</b>: en la pestaña <b>Ajustes</b>, activa <b>Mando a distancia</b> y elige un código de 4 cifras. En otro dispositivo de la misma Wi-Fi (iPhone, tableta, ordenador), abre en el navegador la dirección mostrada y escribe el código. El teléfono Android sigue siendo el motor: debe seguir encendido con la app abierta (y es el que escucha la música en modo DJ). Actívalo solo en una Wi-Fi de confianza. Al final de la pestaña verás la <b>versión</b> y un botón para <b>buscar actualizaciones</b>.</p>
+<p><b>Novedades</b>: el botón <b>Reducir</b> bajo la vista previa la pliega y la detiene para ahorrar batería. Los bloques <b>Efecto</b>, <b>Ajustes</b> y <b>Destellos</b> se pliegan con un toque. Los <b>destellos</b> tienen varios colores (mezclados o uno tras otro), un <b>color a medida</b> con el botón +, un estilo (al azar, barrido, ola, pulsos) y un control de suavidad. Cada <b>franja horaria</b> elige Día o Noche y lanza la lista de reproducción, el modo DJ o nada más; si dos franjas se solapan, gana la más luminosa, y la lista continúa donde se detuvo. Se muestra la duración total de la lista, y la tarjeta <b>Efectos y listas</b> (pestaña Ajustes) exporta o importa tus favoritos y listas en un archivo.</p>
+<p><b>También</b>: <b>Color fijo</b> muestra uno o varios colores sin moverse (respiración a 0). Cada efecto tiene su <b>brillo</b>: bájalo para que los destellos resalten. El <b>Reloj de arena líquido</b> fluye desde el centro, en hilo o en gotas. En la pestaña Ajustes: <b>Encender automáticamente al iniciar</b>, <b>Copia de seguridad completa</b> y <b>Generador de GIF</b>. Las listas admiten hasta 1000 efectos y una guirnalda desconectada se reconecta sola.</p>
+<p><b>Novedades de la 1.10</b>: <b>54 efectos nuevos</b> en la familia «Magia 3D», dibujados en el volumen del árbol: dragón, planetas, portal, fénix, varita, estrella de la punta, escarcha, ballet de hadas, y efectos que se construyen (cinta, telaraña, torre, tiovivo). Los últimos usan grandes masas: cohete, péndulo gigante, marea, avalancha, muelle. El control <b>Intensidad de los colores</b> (pestaña Ajustes, Brillo) quita el blanco oculto en los colores pálidos, también en las listas y favoritos ya guardados. Dos luces superpuestas conservan su color en vez de volverse blancas. <b>También en 3D</b>: tren de Navidad, enjambre de estrellas, y 25 mezclas nuevas de colores vivos. <b>Menos tirones</b>: ninguna otra tarea puede colarse ya entre las partes de una imagen. La cadencia es <b>automática</b>, justo por debajo de la que anuncian tus guirnaldas: desaparece el control de imágenes por segundo. También: disfraces de Navidad, jersey navideño, árbol nevado, vela gigante, piruleta gigante. Y dos bromistas: un árbol achispado y una mecha que hace «puf» antes de explotar de verdad. Al azar y en los ambientes, muchos efectos reciben ahora <b>4 o 5 colores</b>, a veces 7.</p>
+<p><b>El juego Sapinova</b>: toca cinco veces el árbol de la vista previa, o ve a la pestaña Ajustes, Herramientas y versión. En directo (o como mando a distancia), tu árbol de verdad reacciona a la partida: disparos, explosiones, vidas perdidas, victoria. Si el árbol no está en directo, Sapin Studio se cierra mientras juegas, salvo si el acceso remoto o los horarios lo necesitan. Un espectáculo guardado en el árbol sigue.</p>
+<p><b>Novedades de la 1.09</b>: <b>animaciones más regulares</b>. La pantalla solo pide al motor lo que ha cambiado, guardar los ajustes ya no frena las imágenes, el envío a las guirnaldas pasa antes que todo lo demás y la limpieza de memoria se hace una vez por minuto, en mitad de un efecto. Los <b>tonos pálidos tienen más color</b>, sobre todo los rosas, para distinguirse bien del blanco. En <b>modo mando a distancia</b>, si no se encuentra el otro teléfono, la app lo explica y permite reintentar o salir de este modo. Cada imagen sale ahora <b>a su hora exacta</b>, preparada una décima de segundo antes. Los <b>bordes suaves</b> (pestaña Ajustes, Brillo, desmarca para comparar) hacen que las bandas se deslicen de un LED a otro. La prueba de fluidez mide los envíos reales y la vista previa es más fluida, sobre todo en el mando a distancia.</p>
 <p><b>Novedades de la 1.08</b>: La app <b>molesta menos a las guirnaldas</b> durante la animación (una comprobación por minuto) y pide a Android una Wi-Fi más rápida con la pantalla encendida, para reducir los pequeños tirones. Las <b>bandas gruesas pegadas</b> (sin huecos negros) salen más a menudo. <b>67 nuevas armonías vivas</b> (con azules profundos a plena luminosidad) (magenta con turquesa, naranja con violeta…): la mitad de las elecciones al azar son ahora intensas y brillantes.</p>
-<p><b>Novedades de la 1.07</b>: un bloque <b>Brillo</b> (global y nocturno) en la pestaña Guirnaldas; el control de <b>imágenes por segundo</b> va de 10 a 60 (30 por defecto); un botón <b>Probar la fluidez</b> en el Diagnóstico; se quitan 30 efectos menos logrados y una familia <b>Especiales</b> (Cuenta atrás, Aurora boreal, Tarta de cumpleaños, Ecualizador, Regalos) nunca sale al azar; los ambientes rápidos tienen un control de <b>destellos</b> y los destellos aleatorios son más nítidos, a menudo blancos o dorados. Los horarios pueden solaparse (gana el más luminoso) y un horario nuevo empieza sin días marcados; los botones ⏮ ⏭ siempre están visibles; una <b>cuenta atrás automática</b> se lanza el 31 de diciembre a medianoche (bloque Automatismos); 30 imágenes por segundo por defecto; los colores aleatorios evitan fondos azules apagados, tonos casi iguales y el amarillo chillón. Un <b>temporizador de apagado</b> (Automatismos); la <b>notificación</b> tiene botones ⏮ ⏭ 🎲, − y + para el <b>destello</b> (de 10 en 10 %), Abrir y Parar; la casilla <b>Usar esta app como mando</b> convierte un teléfono en el mando del otro; el control de destellos de los ambientes rápidos y de Aleatorio empieza en <b>50 %</b>. El azar y los ambientes rápidos eligen sobre todo entre más de 40 <b>armonías de color</b> (suaves, vivas, verde y rojo para Navidad); los fondos están apagados o bien encendidos; los efectos de bandas ya no llevan destellos en ola; el botón de la notificación enciende o apaga de verdad el árbol, incluso fuera de horario hasta el próximo cambio de franja (verde si está encendido, rojo si está apagado, como el temporizador) sin cerrar la app.</p>
-<p><b>Novedades de la 1.06</b>: el botón <b>✨ Ambiente rápido</b> (y la tarjeta que se abre al iniciar) enciende el árbol con un toque con un ambiente — Navidad, Año Nuevo, Calma, Dinámico, Fiesta, Aleatorio o Modo DJ — que se repite en bucle durante al menos 5 horas. Los horarios también eligen los <b>días de la semana</b> y se pueden duplicar. Unos veinte efectos (nieve, fuego, lluvia, globos, telón…) tienen una <b>dirección</b> a elegir. El <b>Tetris</b> es un juego de verdad, jugado a la perfección y con los colores clásicos. Los efectos de la familia <b>Música</b> (que usan el micrófono) ya no salen al azar salvo que los marques. Un <b>Registro</b> (pestaña Guirnaldas) anota las paradas inesperadas de la app y las pérdidas de conexión.</p>
+<p><b>Novedades de la 1.07</b>: un bloque <b>Brillo</b> (global y nocturno) en la pestaña Ajustes; el control de <b>imágenes por segundo</b> va de 10 a 60 (30 por defecto); un botón <b>Probar la fluidez</b> en el Diagnóstico; se quitan 30 efectos menos logrados y una familia <b>Especiales</b> (Cuenta atrás, Aurora boreal, Tarta de cumpleaños, Ecualizador, Regalos) nunca sale al azar; los ambientes rápidos tienen un control de <b>destellos</b> y los destellos aleatorios son más nítidos, a menudo blancos o dorados. Los horarios pueden solaparse (gana el más luminoso) y un horario nuevo empieza sin días marcados; los botones ⏮ ⏭ siempre están visibles; una <b>cuenta atrás automática</b> se lanza el 31 de diciembre a medianoche (bloque Automatismos); 30 imágenes por segundo por defecto; los colores aleatorios evitan fondos azules apagados, tonos casi iguales y el amarillo chillón. Un <b>temporizador de apagado</b> (Automatismos); la <b>notificación</b> tiene botones ⏮ ⏭ 🎲, − y + para el <b>destello</b> (de 10 en 10 %), Abrir y Parar; la casilla <b>Usar esta app como mando</b> convierte un teléfono en el mando del otro; el control de destellos de los ambientes rápidos y de Aleatorio empieza en <b>50 %</b>. El azar y los ambientes rápidos eligen sobre todo entre más de 40 <b>armonías de color</b> (suaves, vivas, verde y rojo para Navidad); los fondos están apagados o bien encendidos; los efectos de bandas ya no llevan destellos en ola; el botón de la notificación enciende o apaga de verdad el árbol, incluso fuera de horario hasta el próximo cambio de franja (verde si está encendido, rojo si está apagado, como el temporizador) sin cerrar la app.</p>
+<p><b>Novedades de la 1.06</b>: el botón <b>✨ Ambiente rápido</b> (y la tarjeta que se abre al iniciar) enciende el árbol con un toque con un ambiente — Navidad, Año Nuevo, Calma, Dinámico, Fiesta, Aleatorio o Modo DJ — que se repite en bucle durante al menos 5 horas. Los horarios también eligen los <b>días de la semana</b> y se pueden duplicar. Unos veinte efectos (nieve, fuego, lluvia, globos, telón…) tienen una <b>dirección</b> a elegir. El <b>Tetris</b> es un juego de verdad, jugado a la perfección y con los colores clásicos. Los efectos de la familia <b>Música</b> (que usan el micrófono) ya no salen al azar salvo que los marques. Un <b>Registro</b> (pestaña Ajustes) anota las paradas inesperadas de la app y las pérdidas de conexión.</p>
 <p><b>Para que el teléfono no cierre la app</b>: bloquéala en la lista de apps recientes (toca el icono de la app y luego <b>Mantener abierta</b>, o el candado), añádela a las apps que nunca se suspenden (Samsung: Batería, Límites de uso en segundo plano) y pon la batería de la app en <b>Sin restricciones</b>. Reduce mucho los cierres sin eliminarlos siempre: el Registro te dirá si la app se detuvo.</p>
 <h3>Importante: el espectáculo se envía en directo</h3>
-<p>Sapin Studio envía el espectáculo imagen por imagen a la guirnalda: no se guarda nada en su memoria. Por eso el teléfono debe seguir encendido, con la app en marcha y en la misma red Wi-Fi que la guirnalda. Si se detiene o pierde el Wi-Fi, la guirnalda se congela en la última imagen y luego puede volver a su propio modo guardado en la app Twinkly (no está garantizado).</p>
+<p>En directo, Sapin Studio envía el espectáculo imagen por imagen a la guirnalda: no se guarda nada en su memoria. Por eso el teléfono debe seguir encendido, con la app en marcha y en la misma red Wi-Fi que la guirnalda. Si se detiene o pierde el Wi-Fi, la guirnalda se congela en la última imagen y luego puede volver a su propio modo guardado en la app Twinkly (no está garantizado). La única excepción es el <b>Espectáculo guardado en el árbol</b>, que la guirnalda reproduce sin teléfono.</p>
 <h3>Si algo falla</h3>
-<p><b>Tirones o «Guirnalda inalcanzable»</b>: acércate al router, cierra la app Twinkly y mira la tarjeta Diagnóstico (pestaña Guirnaldas). <b>Los efectos no siguen el árbol</b>: repite el mapeo 3D en la app Twinkly. <b>No reacciona a la música</b>: revisa el permiso del micrófono, acerca el teléfono al altavoz, sube la sensibilidad.</p>
+<p><b>Tirones o «Guirnalda inalcanzable»</b>: acércate al router, cierra la app Twinkly y mira la tarjeta Diagnóstico (pestaña Ajustes, Herramientas y versión). <b>Los efectos no siguen el árbol</b>: repite el mapeo 3D en la app Twinkly. <b>No reacciona a la música</b>: revisa el permiso del micrófono, acerca el teléfono al altavoz, sube la sensibilidad.</p>
 <h3>Salud</h3>
 <p>Los efectos muy rápidos (Estroboscopio, destellos, modo DJ) pueden molestar a personas fotosensibles o epilépticas. Los ajustes se guardan automáticamente.</p>
 </div>
 <div data-l="de"><h2>Willkommen bei Sapin Studio</h2>
 <p>Sapin Studio steuert deine Twinkly-Lichterkette von diesem Telefon aus, mit 3D-Effekten, die der echten Form deines Baums folgen. Alles bleibt in deinem WLAN: kein Konto, keine Cloud.</p>
 <h3>Schnellstart</h3>
-<p>1. Tab <b>Lichterketten</b> → <b>Meine Lichterketten suchen</b>. 2. Tippe auf den großen roten Knopf <b>Auf dem Baum einschalten</b>. 3. Wähle im Tab <b>Effekte</b> einen Effekt oder lass den <b>Zufall</b> entscheiden.</p>
+<p>1. Tab <b>Einstellungen</b> → <b>Meine Lichterketten suchen</b>. 2. Tippe auf den großen roten Knopf <b>Baum einschalten</b>. 3. Wähle im Tab <b>Effekte</b> einen Effekt oder erstelle unter <b>Live</b> eine Zufallsliste.</p>
+<p><b>Die Tabs</b>: <b>Effekte</b> (<b>Auswählen</b> für den Effekt, <b>Anpassen</b> für Farben, Regler und Ebenen), <b>Meine Effekte</b>, <b>Live</b>, <b>Im Baum</b>, <b>Musik</b> und <b>Einstellungen</b>. <b>Live</b> 📱: vom Handy gespielt, die App muss offen bleiben. <b>Im Baum</b> 🎄: vom Baum allein gespielt, du kannst die App schließen.</p>
 <h3>In der Vorschau (oben)</h3>
 <p><b>❓ Hilfe</b> öffnet diese Seite. <b>🌐</b> wechselt die Sprache. Unter der Vorschau zeigt die Zeile <b>Läuft gerade</b> den Namen des Effekts. Solange der rote Knopf nicht grün ist, siehst du nur die Vorschau auf dem Telefon: Der echte Baum wird noch nicht gesteuert.</p>
 <h3>1. Lichterkette verbinden</h3>
 <p>Richte deine Lichterkette zuerst einmal mit der offiziellen Twinkly-App ein (WLAN-Verbindung und die 3D-Erfassung des Baums, damit die Effekte seiner Form folgen). Dann: Telefon im <b>selben WLAN</b> wie die Lichterkette, Twinkly-App <b>geschlossen</b>, dann <b>Meine Lichterketten suchen</b> (bis zu 20 Sekunden). Mehrere Lichterketten werden zu einem Baum zusammengefasst.</p>
 <p>Nichts gefunden? Prüfe, dass es kein „Gast“-WLAN ist und die Lichterkette Strom hat. Manche Router blockieren die Suche: Gib dann die IP-Adresse der Lichterkette (in der Geräteliste deines Routers) im Feld <b>oder IP-Adresse</b> ein und tippe auf <b>Hinzufügen</b>. Oben/unten oder vorn/hinten lassen sich vertauschen, falls der Baum auf dem Kopf steht.</p>
 <h3>2. Effekte</h3>
-<p>Tippe auf einen Effekt, um ihn auszuprobieren. Familien und ★ Favoriten filtern die Liste. Du kannst <b>Ebenen übereinanderlegen</b> und ihre <b>Mischung</b> wählen. Pro Effekt: <b>Farben</b> (+ fügt eine hinzu, Schwarz erlaubt, mindestens 2 für Verläufe), <b>Regler</b>, <b>Startpunkt</b>, <b>Richtung</b>, <b>Hintergrund</b> und <b>Hinzugefügtes Funkeln</b> (blitzende Punkte in beliebiger Farbe). 🎲 würfelt eine Einstellung. <b>⭐ Speichern</b> legt den Effekt mit allen Einstellungen unter Meine Effekte ab. Scrolle am rechten Rand: Dort sind keine Regler, so verstellst du nicht versehentlich einen.</p>
-<h3>3. Zufall</h3>
-<p>Hake die Familien an (oder Effekt für Effekt, mit Alle / Keine), aus denen gewählt wird. Die Regler bestimmen den Anteil an Funkeln, die ruhige oder lebhafte Stimmung und die Übergänge. <b>Ein zufälliger Effekt</b> erzeugt nur einen; <b>Erstellen und starten</b> baut eine ganze Wiedergabeliste (bis zu 300 Effekte).</p>
-<h3>4. Meine Effekte und Liste</h3>
-<p><b>Meine Effekte</b> enthält, was du gespeichert hast. ☆ = allgemeiner Favorit, 🎵 = Favorit nur für Musik; beide sind im Zufall und im DJ-Modus nutzbar. <b>Liste</b>: Start, Zurück / Weiter, Dauer jedes Effekts (oder für alle gleich), Übergänge, Mischen, Wiederholen und Speichern der Liste.</p>
+<p>Tippe auf einen Effekt, um ihn auszuprobieren. <b>Alle</b> zeigt die Effekte ohne Musikeffekte, <b>Musikeffekte</b> die, die dem Ton folgen; ★ Favoriten und 🎵 Musik-Favoriten filtern die Liste ebenfalls. Du kannst <b>Ebenen übereinanderlegen</b> und ihre <b>Mischung</b> wählen. Pro Effekt: <b>Farben</b> (+ fügt eine hinzu, Schwarz erlaubt, mindestens 2 für Verläufe), <b>Regler</b>, <b>Startpunkt</b>, <b>Richtung</b>, <b>Hintergrund</b> und <b>Hinzugefügtes Funkeln</b> (blitzende Punkte in beliebiger Farbe). 🎲 würfelt eine Einstellung. <b>💾 Speichern</b> legt den Effekt mit allen Einstellungen unter Meine Effekte ab. Scrolle am rechten Rand: Dort sind keine Regler, so verstellst du nicht versehentlich einen.</p>
+<h3>3. Zufallslisten</h3>
+<p>Tab <b>Live</b>, <b>Zufällige Liste erstellen</b>. Hake die Familien an (oder Effekt für Effekt, mit Alle / Keine), aus denen gewählt wird. Die Regler bestimmen den Anteil an Funkeln, die ruhige oder lebhafte Stimmung und die Übergänge. <b>Ein zufälliger Effekt</b> erzeugt nur einen; <b>Erstellen und starten</b> baut eine ganze Wiedergabeliste (bis zu 300 Effekte).</p>
+<h3>4. Meine Effekte, Live und Im Baum</h3>
+<p><b>Meine Effekte</b> enthält, was du gespeichert hast. Um den laufenden Effekt mit Farben und Einstellungen zu behalten, tippe oben neben seinem Namen auf <b>💾</b>: Das geht in jedem Tab, während einer Liste oder im DJ-Modus. ☆ = allgemeiner Favorit, 🎵 = Favorit nur für Musik; beide sind in Zufallslisten und im DJ-Modus nutzbar. <b>Live</b>: Start, Zurück / Weiter, Dauer jedes Effekts (oder für alle gleich), Übergänge, Mischen, Wiederholen und Speichern der Liste.</p>
+<p><b>Kürzere Seiten</b>: In der Liste, der Show und Meine Effekte steht jeder Effekt in einer Zeile; tippe darauf (oder auf <b>⋯</b>) für die Einstellungen. <b>✏️ Umbenennen</b> ändert den Namen eines gespeicherten Effekts oder eines Effekts der Show. Ein <b>?</b> öffnet die Erklärung einer Einstellung.</p>
+<p><b>Show im Baum gespeichert</b> (Tab Im Baum): Füge den aktuellen Effekt oder die aus <b>Meine Effekte</b> hinzu (vorher oben mit <b>💾</b> behalten), wähle die Länge der Schleife und wie lange jeder spielt, dann <b>Im Baum speichern</b>. Ein <b>Übergang</b> zum nächsten Effekt ist möglich, aber nicht nötig; er belegt einen Film im Speicher, wie ein Effekt. Die Lichterketten spielen danach allein: Du kannst die App schließen. <b>Show starten</b> und <b>Show stoppen</b> gehen auch später, und <b>Speicher löschen</b> leert die Lichterketten, auch die Effekte der Twinkly-App. Die Twinkly-App zeigt diese Show eventuell nicht an. Ein Effekt, der sich aufbaut, spielt immer ganze Durchläufe: Schleife und Spieldauer werden möglichst nah an deine Wahl angepasst, damit er nie mittendrin abbricht. <b>🎲 Zufallsshow</b> füllt die Liste nur aus <b>Meine Effekte</b>: Mindestens einer ist nötig, ein Stern ☆ Favorit reicht nicht. Die Auswahl erfolgt, ohne die Höchstdauer oder den Speicher der Lichterketten zu überschreiten, dessen Maximum angezeigt wird. Je kürzer die Schleifen, desto mehr passen hinein. Du kannst so viele Effekte wie möglich oder eine feste Anzahl verlangen; wenn nötig, werden die Schleifen gekürzt. Die Lichterketten spielen nur eine bestimmte Anzahl Filme hintereinander: Unter <b>Speicher und Grenzen</b> ermittelt <b>Speicher messen</b> diese Zahl (der ganze Speicher wird gelöscht). Wird eine Übertragung abgelehnt, sagt die App, woran es lag, und bietet an, das Angekommene zu behalten. Diese Schleifen reagieren nicht auf Musik, und die Zeitpläne der App steuern sie nicht. Ist der Speicher voll, fragt die App, bevor sie Effekte der Twinkly-App löscht. <b>Meine Shows</b> speichert mehrere Shows mit Namen; sie sind auch in der vollständigen Sicherung. Spielt der Baum allein, zeigt es der große Knopf oben, und ein Tippen übernimmt wieder live.</p>
+<p><b>App vollständig beenden</b> (unten im Tab Einstellungen) stoppt alles: Motor, Benachrichtigung und Zeitpläne. Nur eine im Baum gespeicherte Show läuft weiter. Auch die ausgeklappte Benachrichtigung hat einen Knopf zum vollständigen Beenden (auf Französisch).</p>
+<p><b>Baum-Timer</b> (Tab Im Baum): eine Einschaltzeit und eine Ausschaltzeit, jeden Tag gleich, in den Lichterketten gespeichert. Er funktioniert auch bei geschlossener App, für die gespeicherte Show. Die Zeitpläne im Tab Einstellungen gelten für Live-Effekte bei geöffneter App. <b>Alle Effekte anpassen</b> ändert Schleife, Dauer und Übergang auf einmal.</p>
 <h3>5. Musik und DJ-Modus</h3>
 <p>Das Mikrofon schaltet sich von selbst ein (beim ersten Mal erlauben), wenn du den DJ-Modus oder einen Effekt der Familie Musik startest: Das Telefon hört den Lautsprecher, leg es also direkt daneben. Effekte der Familie Musik folgen dem Beat. Der <b>DJ-Modus</b> wählt Effekte selbst nach Lautstärke und Tempo, mit drei einfachen Reglern (Tempo, Helligkeit, durchschnittliche Effektdauer von 5 bis 90 Sekunden; gewechselt wird bei einem starken Bass oder Drop); senke die <b>Empfindlichkeit</b>, wenn alles überdreht, erhöhe sie, wenn sich nichts bewegt.</p>
 <p>Der <b>DJ-Modus</b> schaltet das Mikrofon von selbst ein und aus, wenn du ihn beendest; der Regler <b>Empfindlichkeit</b> sitzt direkt unter dem Knopf.</p>
@@ -8544,36 +13262,44 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• Oder eine <b>App aus dem Play Store</b>, die den Bildschirm anlässt.</p>
 <p>Lass das Telefon am Ladegerät. Stoppt die Musik beim Sperren des Bildschirms, erlaube Sapin Studio in den Akku-Einstellungen den uneingeschränkten Betrieb.</p>
 <h3>6. Zeitpläne und Nachtmodus</h3>
-<p>Im Tab <b>Lichterketten</b> programmiert die Karte <b>Zeitpläne</b> deinen Baum. Füge Zeiträume „von … bis …“ im Modus <b>Tag</b> (normale Helligkeit) oder <b>Nacht</b> (Helligkeit über <b>Nachthelligkeit</b> einstellbar) hinzu. Außerhalb aller Zeiträume ist der Baum aus. Beispiel: 07:00–23:00 Tag → der Baum geht um 7 Uhr an und um 23 Uhr aus; füge 23:00–07:00 Nacht für ein sanftes Nachtlicht hinzu. Zeiträume über Mitternacht sind möglich. Das Telefon muss eingeschaltet und am Ladegerät bleiben, mit laufender App.</p>
-<p><b>Fernbedienung</b>: Aktiviere im Tab <b>Lichterketten</b> die <b>Fernbedienung</b> und wähle einen 4-stelligen Code. Öffne auf einem anderen Gerät im selben WLAN (iPhone, Tablet, Computer) die angezeigte Adresse im Browser und gib den Code ein. Das Android-Telefon bleibt der Motor: Es muss eingeschaltet bleiben, mit geöffneter App (und es hört im DJ-Modus die Musik). Aktiviere sie nur in einem vertrauenswürdigen WLAN. Unten im Tab siehst du die <b>Version</b> und einen Knopf zur <b>Update-Suche</b>.</p>
-<p><b>Neu</b>: Die Schaltfläche <b>Einklappen</b> unter der Vorschau klappt sie ein und stoppt sie, um Akku zu sparen. Die Blöcke <b>Effekt</b>, <b>Einstellungen</b> und <b>Funkeln</b> klappen per Tippen ein. Das <b>Funkeln</b> hat mehrere Farben (gemischt oder nacheinander), einen Stil (zufällig, Wischen, Welle, Pulsieren) und einen Weichheitsregler. Jeder <b>Zeitraum</b> wählt Tag oder Nacht und startet die Wiedergabeliste, den DJ-Modus oder nichts weiter; Zeiträume dürfen sich nicht überschneiden und die Liste läuft dort weiter, wo sie stehen blieb. Die Gesamtdauer der Liste wird angezeigt, und die Karte <b>Effekte und Listen</b> (Tab Lichterketten) exportiert oder importiert Favoriten und Listen als Datei.</p>
-<p><b>Außerdem</b>: <b>Feste Farbe</b> zeigt eine oder mehrere Farben ohne Bewegung (Atmen auf 0). Jeder Effekt hat seine eigene <b>Helligkeit</b>: senke sie, damit das Funkeln hervortritt. Die <b>Flüssige Sanduhr</b> fließt aus der Mitte, als Strahl oder Tropfen. Im Tab Lichterketten: <b>Beim Start automatisch einschalten</b>, <b>Vollständige Sicherung</b> und <b>GIF-Generator</b>. Listen fassen bis zu 1000 Effekte, und eine getrennte Lichterkette verbindet sich von selbst neu.</p>
+<p>Im Tab <b>Einstellungen</b> programmiert die Karte <b>Zeitpläne</b> deinen Baum. Füge Zeiträume „von … bis …“ im Modus <b>Tag</b> (normale Helligkeit) oder <b>Nacht</b> (Helligkeit über <b>Nachthelligkeit</b> einstellbar) hinzu. Außerhalb aller Zeiträume ist der Baum aus. Beispiel: 07:00–23:00 Tag → der Baum geht um 7 Uhr an und um 23 Uhr aus; füge 23:00–07:00 Nacht für ein sanftes Nachtlicht hinzu. Zeiträume über Mitternacht sind möglich. Das Telefon muss eingeschaltet und am Ladegerät bleiben, mit laufender App.</p>
+<p><b>Fernbedienung</b>: Aktiviere im Tab <b>Einstellungen</b> die <b>Fernbedienung</b> und wähle einen 4-stelligen Code. Öffne auf einem anderen Gerät im selben WLAN (iPhone, Tablet, Computer) die angezeigte Adresse im Browser und gib den Code ein. Das Android-Telefon bleibt der Motor: Es muss eingeschaltet bleiben, mit geöffneter App (und es hört im DJ-Modus die Musik). Aktiviere sie nur in einem vertrauenswürdigen WLAN. Unten im Tab siehst du die <b>Version</b> und einen Knopf zur <b>Update-Suche</b>.</p>
+<p><b>Neu</b>: Die Schaltfläche <b>Einklappen</b> unter der Vorschau klappt sie ein und stoppt sie, um Akku zu sparen. Die Blöcke <b>Effekt</b>, <b>Einstellungen</b> und <b>Funkeln</b> klappen per Tippen ein. Das <b>Funkeln</b> hat mehrere Farben (gemischt oder nacheinander), eine <b>eigene Farbe</b> über die Taste +, einen Stil (zufällig, Wischen, Welle, Pulsieren) und einen Weichheitsregler. Jeder <b>Zeitraum</b> wählt Tag oder Nacht und startet die Wiedergabeliste, den DJ-Modus oder nichts weiter; überschneiden sich zwei Zeiträume, gewinnt der hellere, und die Liste läuft dort weiter, wo sie stehen blieb. Die Gesamtdauer der Liste wird angezeigt, und die Karte <b>Effekte und Listen</b> (Tab Einstellungen) exportiert oder importiert Favoriten und Listen als Datei.</p>
+<p><b>Außerdem</b>: <b>Feste Farbe</b> zeigt eine oder mehrere Farben ohne Bewegung (Atmen auf 0). Jeder Effekt hat seine eigene <b>Helligkeit</b>: senke sie, damit das Funkeln hervortritt. Die <b>Flüssige Sanduhr</b> fließt aus der Mitte, als Strahl oder Tropfen. Im Tab Einstellungen: <b>Beim Start automatisch einschalten</b>, <b>Vollständige Sicherung</b> und <b>GIF-Generator</b>. Listen fassen bis zu 1000 Effekte, und eine getrennte Lichterkette verbindet sich von selbst neu.</p>
+<p><b>Neu in 1.10</b>: <b>54 neue Effekte</b> in der Familie „3D-Magie“, im Volumen des Baums gezeichnet: Drache, Planeten, Portal, Phönix, Zauberstab, Stern der Spitze, Frost, Feenballett, und Effekte, die sich aufbauen (Band, Netz, Turm, Karussell). Die neuesten setzen auf große Flächen: Rakete, Riesenpendel, Gezeiten, Lawine, Feder. Der Regler <b>Farbintensität</b> (Reiter Einstellungen, Helligkeit) entfernt das versteckte Weiß aus blassen Farben, auch bei gespeicherten Listen und Favoriten. Überlagerte Lichter behalten ihre Farbe, statt weiß zu werden. <b>Ebenfalls in 3D</b>: Weihnachtszug, Sternenschwarm, und 25 neue kräftige Farbmischungen. <b>Weniger Ruckler</b>: Keine andere Aufgabe kann sich mehr zwischen die Teile eines Bildes schieben. Die Bildrate ist <b>automatisch</b>, knapp unter der, die deine Lichterketten melden: Der Regler für Bilder pro Sekunde entfällt. Außerdem: Weihnachtskostüme, Weihnachtspulli, verschneiter Baum, Riesenkerze, Riesenlutscher. Und zwei Scherzbolde: ein beschwipster Baum und eine Lunte, die erst „puff“ macht und dann richtig explodiert. Bei Zufall und Stimmungen bekommen viele Effekte jetzt <b>4 oder 5 Farben</b>, manchmal 7.</p>
+<p><b>Das Spiel Sapinova</b>: Tippe fünfmal auf den Baum in der Vorschau oder öffne im Tab Einstellungen „Werkzeuge und Version“. Im Live-Betrieb (oder als Fernbedienung) reagiert dein echter Baum auf das Spiel: Schüsse, Explosionen, verlorene Leben, Sieg. Ist der Baum nicht live, schließt sich Sapin Studio während des Spiels, außer Fernzugriff oder Zeitplan brauchen es. Eine im Baum gespeicherte Show läuft weiter.</p>
+<p><b>Neu in 1.09</b>: <b>gleichmäßigere Animationen</b>. Der Bildschirm fragt nur noch ab, was sich geändert hat, das Speichern der Einstellungen hält die Bilder nicht mehr auf, das Senden an die Lichterketten hat Vorrang, und der Speicher wird einmal pro Minute mitten in einem Effekt aufgeräumt. <b>Blasse Farbtöne sind kräftiger</b>, vor allem Rosa, damit sie sich gut von Weiß abheben. Im <b>Fernbedienungsmodus</b> erklärt die App, wenn das andere Telefon nicht gefunden wird, und bietet an, es erneut zu versuchen oder den Modus zu beenden. Jedes Bild geht jetzt <b>genau zur richtigen Zeit</b> hinaus, eine Zehntelsekunde im Voraus vorbereitet. <b>Weiche Kanten</b> (Reiter Einstellungen, Helligkeit, zum Vergleich abwählen) lassen die Bänder von LED zu LED gleiten. Der Flüssigkeitstest misst, was wirklich gesendet wird, und die Vorschau läuft flüssiger, vor allem auf der Fernbedienung.</p>
 <p><b>Neu in 1.08</b>: Die App <b>stört die Lichterketten seltener</b> während der Animation (eine Prüfung pro Minute) und fordert bei eingeschaltetem Bildschirm ein reaktionsschnelleres WLAN an, um kleine Ruckler zu mindern. <b>Breite, lückenlose Bänder</b> (ohne schwarze Lücken) erscheinen öfter. <b>67 neue kräftige Farbharmonien</b> (auch tiefes Blau bei voller Helligkeit) (Magenta mit Türkis, Orange mit Violett …): jede zweite Zufallswahl ist jetzt kräftig und leuchtend.</p>
-<p><b>Neu in 1.07</b>: ein Block <b>Helligkeit</b> (gesamt und nachts) im Tab Lichterketten; der Regler <b>Bilder pro Sekunde</b> reicht von 10 bis 60 (Standard 30); eine Schaltfläche <b>Flüssigkeit testen</b> in der Diagnose; 30 schwächere Effekte entfallen, und eine Familie <b>Spezial</b> (Countdown, Polarlicht, Geburtstagstorte, Equalizer, Geschenke) wird nie zufällig gewählt; Schnelle Stimmungen haben einen <b>Funkel</b>-Regler und zufälliges Funkeln ist schärfer, oft weiß oder golden. Zeitpläne dürfen sich überschneiden (der hellere gewinnt) und ein neuer Zeitplan startet ohne gewählte Tage; die Tasten ⏮ ⏭ sind immer sichtbar; ein <b>automatischer Countdown</b> läuft am 31. Dezember um Mitternacht (Block Automatik); standardmäßig 30 Bilder pro Sekunde; zufällige Farben meiden trübe blaue Hintergründe, fast gleiche Töne und grelles Gelb. Ein <b>Ausschalt-Timer</b> (Automatik); die <b>Benachrichtigung</b> hat Tasten ⏮ ⏭ 🎲, − und + für das <b>Funkeln</b> (in 10-%-Schritten), Öffnen und Stopp; mit <b>Diese App als Fernbedienung nutzen</b> wird ein Telefon zur Fernbedienung des anderen; der Funkel-Regler der Schnellstimmungen und von Zufall startet bei <b>50 %</b>. Zufall und Schnellstimmungen wählen jetzt meist aus über 40 <b>Farbharmonien</b> (sanft, kräftig, Grün und Rot für Weihnachten); Hintergründe sind aus oder klar beleuchtet; Bänder-Effekte bekommen kein Wellenfunkeln mehr; die Taste der Benachrichtigung schaltet den Baum wirklich ein oder aus, auch außerhalb der Zeitpläne bis zum nächsten Wechsel (grün = an, rot = aus, wie der Timer), ohne die App zu schließen.</p>
-<p><b>Neu in 1.06</b>: Die Schaltfläche <b>✨ Schnelle Stimmung</b> (und die Karte beim Start) schaltet den Baum mit einem Tipp ein — mit einer Stimmung wie Weihnachten, Silvester, Ruhig, Dynamisch, Party, Zufall oder DJ-Modus, die mindestens 5 Stunden in Schleife läuft. Die Zeitfenster wählen auch die <b>Wochentage</b> und lassen sich duplizieren. Rund zwanzig Effekte (Schnee, Feuer, Regen, Ballons, Bühnenvorhang …) haben eine <b>Richtung</b> zur Auswahl. <b>Tetris</b> ist ein echtes Spiel, perfekt gespielt, in klassischen Farben. Effekte der Familie <b>Musik</b> (mit Mikrofon) werden nicht mehr zufällig gezogen, außer du hakst sie an. Ein <b>Protokoll</b> (Tab Lichterketten) hält unerwartete Stopps der App und Verbindungsverluste fest.</p>
+<p><b>Neu in 1.07</b>: ein Block <b>Helligkeit</b> (gesamt und nachts) im Tab Einstellungen; der Regler <b>Bilder pro Sekunde</b> reicht von 10 bis 60 (Standard 30); eine Schaltfläche <b>Flüssigkeit testen</b> in der Diagnose; 30 schwächere Effekte entfallen, und eine Familie <b>Spezial</b> (Countdown, Polarlicht, Geburtstagstorte, Equalizer, Geschenke) wird nie zufällig gewählt; Schnelle Stimmungen haben einen <b>Funkel</b>-Regler und zufälliges Funkeln ist schärfer, oft weiß oder golden. Zeitpläne dürfen sich überschneiden (der hellere gewinnt) und ein neuer Zeitplan startet ohne gewählte Tage; die Tasten ⏮ ⏭ sind immer sichtbar; ein <b>automatischer Countdown</b> läuft am 31. Dezember um Mitternacht (Block Automatik); standardmäßig 30 Bilder pro Sekunde; zufällige Farben meiden trübe blaue Hintergründe, fast gleiche Töne und grelles Gelb. Ein <b>Ausschalt-Timer</b> (Automatik); die <b>Benachrichtigung</b> hat Tasten ⏮ ⏭ 🎲, − und + für das <b>Funkeln</b> (in 10-%-Schritten), Öffnen und Stopp; mit <b>Diese App als Fernbedienung nutzen</b> wird ein Telefon zur Fernbedienung des anderen; der Funkel-Regler der Schnellstimmungen und von Zufall startet bei <b>50 %</b>. Zufall und Schnellstimmungen wählen jetzt meist aus über 40 <b>Farbharmonien</b> (sanft, kräftig, Grün und Rot für Weihnachten); Hintergründe sind aus oder klar beleuchtet; Bänder-Effekte bekommen kein Wellenfunkeln mehr; die Taste der Benachrichtigung schaltet den Baum wirklich ein oder aus, auch außerhalb der Zeitpläne bis zum nächsten Wechsel (grün = an, rot = aus, wie der Timer), ohne die App zu schließen.</p>
+<p><b>Neu in 1.06</b>: Die Schaltfläche <b>✨ Schnelle Stimmung</b> (und die Karte beim Start) schaltet den Baum mit einem Tipp ein — mit einer Stimmung wie Weihnachten, Silvester, Ruhig, Dynamisch, Party, Zufall oder DJ-Modus, die mindestens 5 Stunden in Schleife läuft. Die Zeitfenster wählen auch die <b>Wochentage</b> und lassen sich duplizieren. Rund zwanzig Effekte (Schnee, Feuer, Regen, Ballons, Bühnenvorhang …) haben eine <b>Richtung</b> zur Auswahl. <b>Tetris</b> ist ein echtes Spiel, perfekt gespielt, in klassischen Farben. Effekte der Familie <b>Musik</b> (mit Mikrofon) werden nicht mehr zufällig gezogen, außer du hakst sie an. Ein <b>Protokoll</b> (Tab Einstellungen) hält unerwartete Stopps der App und Verbindungsverluste fest.</p>
 <p><b>Damit das Handy die App nicht beendet</b>: Sperre sie in der Liste der zuletzt verwendeten Apps (App-Symbol antippen, dann <b>Geöffnet lassen</b> oder das Schloss), nimm sie in die Apps auf, die nie in den Ruhezustand gehen (Samsung: Akku, Hintergrundnutzungsbeschränkungen) und stelle den Akku der App auf <b>Unbeschränkt</b>. Das verringert die Abbrüche stark, ohne sie immer zu beseitigen: Das Protokoll zeigt dir, ob die App gestoppt wurde.</p>
 <h3>Wichtig: Die Show wird live gesendet</h3>
-<p>Sapin Studio sendet die Show Bild für Bild an die Lichterkette: Im Speicher der Lichterkette wird nichts abgelegt. Das Telefon muss deshalb eingeschaltet bleiben, mit laufender App und im selben WLAN wie die Lichterkette. Stoppt es oder verliert es das WLAN, friert die Lichterkette beim letzten Bild ein und kehrt dann eventuell zu ihrem eigenen, in der Twinkly-App gespeicherten Modus zurück (nicht garantiert).</p>
+<p>Im Live-Modus sendet Sapin Studio die Show Bild für Bild an die Lichterkette: Im Speicher der Lichterkette wird nichts abgelegt. Das Telefon muss deshalb eingeschaltet bleiben, mit laufender App und im selben WLAN wie die Lichterkette. Stoppt es oder verliert es das WLAN, friert die Lichterkette beim letzten Bild ein und kehrt dann eventuell zu ihrem eigenen, in der Twinkly-App gespeicherten Modus zurück (nicht garantiert). Einzige Ausnahme ist die <b>Show im Baum gespeichert</b>, die die Lichterkette ohne Telefon abspielt.</p>
 <h3>Wenn etwas nicht klappt</h3>
-<p><b>Ruckeln oder „Lichterkette nicht erreichbar“</b>: Geh näher an den Router, schließe die Twinkly-App und sieh dir die Diagnose-Karte an (Tab Lichterketten). <b>Effekte folgen dem Baum nicht</b>: Wiederhole die 3D-Erfassung in der Twinkly-App. <b>Keine Reaktion auf Musik</b>: Prüfe die Mikrofon-Berechtigung, leg das Telefon näher an den Lautsprecher, erhöhe die Empfindlichkeit.</p>
+<p><b>Ruckeln oder „Lichterkette nicht erreichbar“</b>: Geh näher an den Router, schließe die Twinkly-App und sieh dir die Diagnose-Karte an (Tab Einstellungen, Werkzeuge und Version). <b>Effekte folgen dem Baum nicht</b>: Wiederhole die 3D-Erfassung in der Twinkly-App. <b>Keine Reaktion auf Musik</b>: Prüfe die Mikrofon-Berechtigung, leg das Telefon näher an den Lautsprecher, erhöhe die Empfindlichkeit.</p>
 <h3>Gesundheit</h3>
 <p>Sehr schnelle Effekte (Stroboskop, Blitze, DJ-Modus) können lichtempfindliche Personen oder Epileptiker belasten. Die Einstellungen werden automatisch gespeichert.</p>
 </div>
 <div data-l="pt"><h2>Bem-vindo ao Sapin Studio</h2>
 <p>O Sapin Studio controla seu pisca-pisca Twinkly a partir deste telefone, com efeitos 3D que seguem a forma real da sua árvore. Tudo fica no seu Wi-Fi: sem conta, sem nuvem.</p>
 <h3>Início rápido</h3>
-<p>1. Aba <b>Pisca-piscas</b> → <b>Procurar meus pisca-piscas</b>. 2. Toque no grande botão vermelho <b>Acender na árvore</b>. 3. Escolha um efeito na aba <b>Efeitos</b>, ou deixe o <b>Acaso</b> fazer isso.</p>
+<p>1. Aba <b>Ajustes</b> → <b>Procurar meus pisca-piscas</b>. 2. Toque no grande botão vermelho <b>Acender a árvore</b>. 3. Escolha um efeito na aba <b>Efeitos</b>, ou crie uma lista aleatória em <b>Ao vivo</b>.</p>
+<p><b>As abas</b>: <b>Efeitos</b> (<b>Escolher</b> para o efeito, <b>Ajustar</b> para as cores, os controles e as camadas), <b>Meus efeitos</b>, <b>Ao vivo</b>, <b>Na árvore</b>, <b>Música</b> e <b>Ajustes</b>. <b>Ao vivo</b> 📱: tocado pelo celular, o app precisa ficar aberto. <b>Na árvore</b> 🎄: tocado só pela árvore, você pode fechar o app.</p>
 <h3>No visor (no alto)</h3>
 <p><b>❓ Ajuda</b> abre esta página. <b>🌐</b> muda o idioma. Abaixo da prévia, a linha <b>Tocando agora</b> mostra o nome do efeito. Enquanto o botão vermelho não ficar verde, você vê apenas a prévia no telefone: a árvore de verdade ainda não está sendo controlada.</p>
 <h3>1. Conectar o pisca-pisca</h3>
 <p>Primeiro configure o pisca-pisca uma vez com o app oficial da Twinkly (conexão Wi-Fi e o mapeamento 3D da árvore, para os efeitos seguirem a forma dela). Depois: telefone no <b>mesmo Wi-Fi</b> do pisca-pisca, app Twinkly <b>fechado</b>, e <b>Procurar meus pisca-piscas</b> (até 20 segundos). Vários pisca-piscas são reunidos em uma única árvore.</p>
 <p>Não achou nada? Verifique se não é um Wi-Fi de «convidados» e se o pisca-pisca está ligado na tomada. Alguns roteadores bloqueiam a busca: digite então o endereço IP do pisca-pisca (aparece na lista de dispositivos do roteador) no campo <b>ou endereço IP</b> e toque em <b>Adicionar</b>. Você pode inverter cima/baixo ou frente/trás se a árvore estiver de cabeça para baixo.</p>
 <h3>2. Efeitos</h3>
-<p>Toque em um efeito para testá-lo. As famílias e ★ Favoritos filtram a lista. Você pode <b>sobrepor camadas</b> e escolher a <b>mistura</b>. Para cada efeito: <b>cores</b> (+ para adicionar, preto permitido, mínimo de 2 para degradês), <b>controles deslizantes</b>, <b>ponto de partida</b>, <b>direção</b>, <b>fundo</b> e <b>Cintilações adicionadas</b> (pontos que piscam, na cor que quiser). 🎲 dá um ajuste aleatório. <b>⭐ Salvar</b> guarda o efeito com todos os ajustes em Meus efeitos. Role pela borda direita: essa área não tem controles, assim você não move um sem querer.</p>
-<h3>3. Acaso</h3>
-<p>Marque as famílias (ou efeito por efeito, com Todos / Nenhum) de onde sortear. Os indicadores definem a proporção de cintilações, o clima calmo ou dinâmico e as transições. <b>Um efeito aleatório</b> cria só um; <b>Criar e iniciar</b> monta uma lista de reprodução inteira (até 300 efeitos).</p>
-<h3>4. Meus efeitos e Lista</h3>
-<p><b>Meus efeitos</b> reúne o que você salvou. ☆ = favorito geral, 🎵 = favorito reservado à música; os dois podem ser usados em Acaso e no modo DJ. <b>Lista</b>: Iniciar, Anterior / Próximo, duração de cada efeito (ou a mesma para todos), transições, embaralhar, em loop e salvar a lista.</p>
+<p>Toque em um efeito para testá-lo. <b>Todos</b> mostra os efeitos sem os musicais, <b>Efeitos musicais</b> os que seguem o som; ★ Favoritos e 🎵 Favoritos de música também filtram a lista. Você pode <b>sobrepor camadas</b> e escolher a <b>mistura</b>. Para cada efeito: <b>cores</b> (+ para adicionar, preto permitido, mínimo de 2 para degradês), <b>controles deslizantes</b>, <b>ponto de partida</b>, <b>direção</b>, <b>fundo</b> e <b>Cintilações adicionadas</b> (pontos que piscam, na cor que quiser). 🎲 dá um ajuste aleatório. <b>💾 Salvar</b> guarda o efeito com todos os ajustes em Meus efeitos. Role pela borda direita: essa área não tem controles, assim você não move um sem querer.</p>
+<h3>3. Listas aleatórias</h3>
+<p>Aba <b>Ao vivo</b>, <b>Criar uma lista aleatória</b>. Marque as famílias (ou efeito por efeito, com Todos / Nenhum) de onde sortear. Os indicadores definem a proporção de cintilações, o clima calmo ou dinâmico e as transições. <b>Um efeito aleatório</b> cria só um; <b>Criar e iniciar</b> monta uma lista de reprodução inteira (até 300 efeitos).</p>
+<h3>4. Meus efeitos, Ao vivo e Na árvore</h3>
+<p><b>Meus efeitos</b> reúne o que você salvou. Para guardar o efeito que está passando, com as cores e os ajustes, toque em <b>💾</b> no topo, ao lado do nome: funciona em todas as abas, durante uma lista ou no modo DJ. ☆ = favorito geral, 🎵 = favorito reservado à música; os dois podem ser usados nas listas aleatórias e no modo DJ. <b>Ao vivo</b>: Iniciar, Anterior / Próximo, duração de cada efeito (ou a mesma para todos), transições, embaralhar, em loop e salvar a lista.</p>
+<p><b>Telas mais curtas</b>: na lista, no show e em Meus efeitos, cada efeito ocupa uma linha; toque nela (ou em <b>⋯</b>) para ver os ajustes. <b>✏️ Renomear</b> muda o nome de um efeito salvo ou do show. Um <b>?</b> abre a explicação de um ajuste.</p>
+<p><b>Show guardado na árvore</b> (aba Na árvore): adicione o efeito atual ou os de <b>Meus efeitos</b> (guarde-os antes com <b>💾</b>, no topo), escolha a duração do loop e por quanto tempo cada um toca, depois <b>Salvar na árvore</b>. A <b>transição</b> para o próximo efeito é opcional; ela ocupa um filme na memória, como um efeito. As guirlandas tocam sozinhas: você pode fechar o app. <b>Iniciar</b> e <b>Parar o show</b> também funcionam depois, e <b>Apagar a memória</b> esvazia as guirlandas, inclusive os efeitos do app Twinkly. O app Twinkly pode não mostrar este show. Um efeito que se constrói sempre faz voltas inteiras: o loop e o tempo são ajustados o mais perto possível da sua escolha, para não cortá-lo no meio. <b>🎲 Show aleatório</b> preenche a lista só com <b>Meus efeitos</b>: é preciso pelo menos um, e uma estrela ☆ Favorito não basta. Ele escolhe sem passar da duração máxima nem da memória das guirlandas, cujo máximo é mostrado. Quanto mais curtos os loops, mais cabem. Você pode pedir o máximo de efeitos ou um número exato; se preciso, os loops são encurtados. As guirlandas tocam só um certo número de filmes seguidos: em <b>Memória e limites</b>, <b>Medir a memória</b> descobre esse número (toda a memória é apagada). Se um envio é recusado, o app diz o que bloqueou e propõe manter o que passou. Esses loops não reagem à música e os horários do app não os controlam. Se a memória estiver cheia, o app pergunta antes de apagar os efeitos do app Twinkly. <b>Meus shows</b> guarda vários shows com nome; eles também estão no backup completo. Quando a árvore toca sozinha, o botão grande no topo mostra isso, e um toque retoma o modo ao vivo.</p>
+<p><b>Fechar o app completamente</b> (no fim da aba Ajustes) para tudo: motor, notificação e horários. Só um show guardado na árvore continua. A notificação expandida também tem um botão para fechar o app completamente (em francês).</p>
+<p><b>Timer da árvore</b> (aba Na árvore): uma hora para acender e uma para apagar, as mesmas todos os dias, guardadas nas guirlandas. Funciona mesmo com o app fechado, para o show. Os horários da aba Ajustes servem para o modo ao vivo, com o app aberto. <b>Ajustar todos os efeitos</b> muda de uma vez o loop, a duração e a transição.</p>
 <h3>5. Música e modo DJ</h3>
 <p>O microfone liga sozinho (permita na primeira vez) quando você inicia o modo DJ ou um efeito da família Música: o telefone escuta a caixa de som, então coloque-o bem perto. Os efeitos da família Música seguem o ritmo. O <b>modo DJ</b> escolhe os efeitos sozinho conforme o volume e o tempo, com três indicadores simples (velocidade, brilho, duração média de um efeito de 5 a 90 segundos; a troca acontece num grave forte ou drop); diminua a <b>Sensibilidade</b> se tudo disparar, aumente se nada se mexer.</p>
 <p>O <b>modo DJ</b> liga o microfone sozinho e o desliga quando você o para; o ajuste de <b>Sensibilidade</b> fica logo abaixo do botão.</p>
@@ -8582,36 +13308,44 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• Ou um <b>app da Play Store</b> que mantenha a tela acesa.</p>
 <p>Deixe o telefone na tomada. Se a música parar quando a tela bloquear, permita que o Sapin Studio funcione sem restrições nas configurações de bateria.</p>
 <h3>6. Horários e modo noite</h3>
-<p>Na aba <b>Pisca-piscas</b>, o cartão <b>Horários</b> programa sua árvore. Adicione faixas «de tal hora até tal hora» no modo <b>Dia</b> (brilho normal) ou <b>Noite</b> (brilho ajustável em <b>Brilho noturno</b>). Fora de todas as faixas, a árvore fica apagada. Exemplo: 07:00–23:00 Dia → a árvore acende às 7h e apaga às 23h; adicione 23:00–07:00 Noite para uma luz noturna suave. Faixas que passam da meia-noite são aceitas. O telefone precisa ficar ligado e na tomada, com o app aberto.</p>
-<p><b>Controle remoto</b>: na aba <b>Pisca-piscas</b>, ative <b>Controle remoto</b> e escolha um código de 4 dígitos. Em outro aparelho na mesma rede Wi-Fi (iPhone, tablet, computador), abra o endereço mostrado no navegador e digite o código. O telefone Android continua sendo o motor: precisa ficar ligado com o app aberto (e é ele que escuta a música no modo DJ). Ative apenas em uma rede Wi-Fi de confiança. No fim da aba você vê a <b>versão</b> e um botão para <b>procurar atualizações</b>.</p>
-<p><b>Novidades</b>: o botão <b>Recolher</b> sob a prévia a recolhe e a para para economizar bateria. Os blocos <b>Efeito</b>, <b>Ajustes</b> e <b>Cintilações</b> se recolhem com um toque. As <b>cintilações</b> têm várias cores (misturadas ou uma após a outra), um estilo (aleatório, varredura, onda, pulsos) e um controle de suavidade. Cada <b>faixa de horário</b> escolhe Dia ou Noite e inicia a lista de reprodução, o modo DJ ou nada mais; as faixas não podem se sobrepor e a lista continua de onde parou. A duração total da lista é exibida, e o cartão <b>Efeitos e listas</b> (aba Pisca-piscas) exporta ou importa seus favoritos e listas em um arquivo.</p>
-<p><b>Também</b>: <b>Cor fixa</b> mostra uma ou várias cores sem se mexer (respiração em 0). Cada efeito tem seu <b>brilho</b>: reduza-o para as cintilações aparecerem. A <b>Ampulheta líquida</b> escorre do meio, em fio ou em gotas. Na aba Cordões: <b>Ligar automaticamente ao iniciar</b>, <b>Backup completo</b> e <b>Gerador de GIF</b>. As listas aceitam até 1000 efeitos e um cordão desconectado se reconecta sozinho.</p>
+<p>Na aba <b>Ajustes</b>, o cartão <b>Horários</b> programa sua árvore. Adicione faixas «de tal hora até tal hora» no modo <b>Dia</b> (brilho normal) ou <b>Noite</b> (brilho ajustável em <b>Brilho noturno</b>). Fora de todas as faixas, a árvore fica apagada. Exemplo: 07:00–23:00 Dia → a árvore acende às 7h e apaga às 23h; adicione 23:00–07:00 Noite para uma luz noturna suave. Faixas que passam da meia-noite são aceitas. O telefone precisa ficar ligado e na tomada, com o app aberto.</p>
+<p><b>Controle remoto</b>: na aba <b>Ajustes</b>, ative <b>Controle remoto</b> e escolha um código de 4 dígitos. Em outro aparelho na mesma rede Wi-Fi (iPhone, tablet, computador), abra o endereço mostrado no navegador e digite o código. O telefone Android continua sendo o motor: precisa ficar ligado com o app aberto (e é ele que escuta a música no modo DJ). Ative apenas em uma rede Wi-Fi de confiança. No fim da aba você vê a <b>versão</b> e um botão para <b>procurar atualizações</b>.</p>
+<p><b>Novidades</b>: o botão <b>Recolher</b> sob a prévia a recolhe e a para para economizar bateria. Os blocos <b>Efeito</b>, <b>Ajustes</b> e <b>Cintilações</b> se recolhem com um toque. As <b>cintilações</b> têm várias cores (misturadas ou uma após a outra), uma <b>cor sob medida</b> com o botão +, um estilo (aleatório, varredura, onda, pulsos) e um controle de suavidade. Cada <b>faixa de horário</b> escolhe Dia ou Noite e inicia a lista de reprodução, o modo DJ ou nada mais; se duas faixas se sobrepõem, vale a mais luminosa, e a lista continua de onde parou. A duração total da lista é exibida, e o cartão <b>Efeitos e listas</b> (aba Ajustes) exporta ou importa seus favoritos e listas em um arquivo.</p>
+<p><b>Também</b>: <b>Cor fixa</b> mostra uma ou várias cores sem se mexer (respiração em 0). Cada efeito tem seu <b>brilho</b>: reduza-o para as cintilações aparecerem. A <b>Ampulheta líquida</b> escorre do meio, em fio ou em gotas. Na aba Ajustes: <b>Ligar automaticamente ao iniciar</b>, <b>Backup completo</b> e <b>Gerador de GIF</b>. As listas aceitam até 1000 efeitos e um cordão desconectado se reconecta sozinho.</p>
+<p><b>Novidades da 1.10</b>: <b>54 novos efeitos</b> na família «Magia 3D», desenhados no volume da árvore: dragão, planetas, portal, fênix, varinha, estrela do topo, geada, balé de fadas, e efeitos que se constroem (fita, teia, torre, carrossel). Os últimos usam grandes massas: foguete, pêndulo gigante, maré, avalanche, mola. O controle <b>Intensidade das cores</b> (aba Ajustes, Brilho) retira o branco escondido nas cores claras, mesmo nas listas e favoritos já salvos. Duas luzes sobrepostas mantêm a cor em vez de ficarem brancas. <b>Também em 3D</b>: trem de Natal, enxame de estrelas, e 25 novas misturas de cores vivas. <b>Menos solavancos</b>: nenhuma outra tarefa pode mais se intrometer entre as partes de uma imagem. A cadência é <b>automática</b>, logo abaixo da que as suas guirlandas anunciam: o controle de imagens por segundo desaparece. Também: fantasias de Natal, suéter de Natal, árvore nevada, vela gigante, pirulito gigante. E dois brincalhões: uma árvore alegrinha e um pavio que faz «puf» antes de explodir de verdade. No acaso e nos climas, muitos efeitos agora recebem <b>4 ou 5 cores</b>, às vezes 7.</p>
+<p><b>O jogo Sapinova</b>: toque cinco vezes na árvore da prévia, ou vá à aba Ajustes, Ferramentas e versão. Ao vivo (ou como controle remoto), sua árvore de verdade reage à partida: tiros, explosões, vidas perdidas, vitória. Se a árvore não estiver ao vivo, o Sapin Studio fecha enquanto você joga, exceto se o acesso remoto ou os horários precisarem dele. Um espetáculo guardado na árvore continua.</p>
+<p><b>Novidades da 1.09</b>: <b>animações mais regulares</b>. A tela só pede ao motor o que mudou, salvar os ajustes não trava mais as imagens, o envio às guirlandas vem antes de todo o resto e a limpeza da memória é feita uma vez por minuto, no meio de um efeito. Os <b>tons claros têm mais cor</b>, sobretudo os rosas, para se distinguirem bem do branco. No <b>modo controle remoto</b>, se o outro telefone não for encontrado, o app explica e permite tentar de novo ou sair desse modo. Cada imagem sai agora <b>na hora exata</b>, preparada um décimo de segundo antes. As <b>bordas suaves</b> (aba Ajustes, Brilho, desmarque para comparar) fazem as faixas deslizarem de um LED para o outro. O teste de fluidez mede os envios reais e a prévia está mais fluida, sobretudo no controle remoto.</p>
 <p><b>Novidades da 1.08</b>: O app <b>interrompe menos as guirlandas</b> durante a animação (uma verificação por minuto) e pede ao Android um Wi-Fi mais rápido com a tela ligada, para reduzir os pequenos solavancos. As <b>faixas grossas coladas</b> (sem espaços pretos) aparecem mais vezes. <b>67 novas harmonias vivas</b> (com azuis profundos em plena luminosidade) (magenta com turquesa, laranja com violeta…): metade das escolhas ao acaso agora é intensa e luminosa.</p>
-<p><b>Novidades da 1.07</b>: um bloco <b>Brilho</b> (global e noturno) na aba Guirlandas; o controle de <b>quadros por segundo</b> vai de 10 a 60 (30 por padrão); um botão <b>Testar a fluidez</b> no Diagnóstico; 30 efeitos menos bem-sucedidos foram removidos, e uma família <b>Especiais</b> (Contagem regressiva, Aurora boreal, Bolo de aniversário, Equalizador, Presentes) nunca é sorteada; os ambientes rápidos têm um controle de <b>cintilações</b> e as cintilações aleatórias são mais nítidas, muitas vezes brancas ou douradas. Os horários podem se sobrepor (vale o mais luminoso) e um novo horário começa sem dias marcados; os botões ⏮ ⏭ ficam sempre visíveis; uma <b>contagem regressiva automática</b> roda em 31 de dezembro à meia-noite (bloco Automações); 30 quadros por segundo por padrão; as cores aleatórias evitam fundos azuis foscos, tons quase iguais e amarelo berrante. Um <b>temporizador de desligamento</b> (Automatismos); a <b>notificação</b> tem botões ⏮ ⏭ 🎲, − e + para o <b>brilho cintilante</b> (de 10 em 10 %), Abrir e Parar; a caixa <b>Usar este app como controle remoto</b> transforma um telefone no controle do outro; o controle de cintilação dos ambientes rápidos e do Aleatório começa em <b>50 %</b>. O aleatório e os ambientes rápidos escolhem agora sobretudo entre mais de 40 <b>harmonias de cores</b> (suaves, vivas, verde e vermelho para o Natal); os fundos ficam apagados ou bem acesos; os efeitos de faixas já não têm cintilação em onda; o botão da notificação liga ou desliga de verdade a árvore, mesmo fora do horário até a próxima troca de faixa (verde se aceso, vermelho se apagado, como o temporizador) sem fechar o app.</p>
-<p><b>Novidades da 1.06</b>: o botão <b>✨ Ambiente rápido</b> (e o cartão que abre ao iniciar) acende a árvore com um toque com um ambiente — Natal, Ano Novo, Calmo, Dinâmico, Festa, Aleatório ou Modo DJ — que toca em ciclo por pelo menos 5 horas. Os horários também escolhem os <b>dias da semana</b> e podem ser duplicados. Cerca de vinte efeitos (neve, fogo, chuva, balões, cortina de palco…) têm uma <b>direção</b> à escolha. O <b>Tetris</b> é um jogo de verdade, jogado com perfeição e nas cores clássicas. Os efeitos da família <b>Música</b> (que usam o microfone) não saem mais ao acaso, a menos que você os marque. Um <b>Registro</b> (aba Cordões) anota as paradas inesperadas do app e as perdas de conexão.</p>
+<p><b>Novidades da 1.07</b>: um bloco <b>Brilho</b> (global e noturno) na aba Ajustes; o controle de <b>quadros por segundo</b> vai de 10 a 60 (30 por padrão); um botão <b>Testar a fluidez</b> no Diagnóstico; 30 efeitos menos bem-sucedidos foram removidos, e uma família <b>Especiais</b> (Contagem regressiva, Aurora boreal, Bolo de aniversário, Equalizador, Presentes) nunca é sorteada; os ambientes rápidos têm um controle de <b>cintilações</b> e as cintilações aleatórias são mais nítidas, muitas vezes brancas ou douradas. Os horários podem se sobrepor (vale o mais luminoso) e um novo horário começa sem dias marcados; os botões ⏮ ⏭ ficam sempre visíveis; uma <b>contagem regressiva automática</b> roda em 31 de dezembro à meia-noite (bloco Automações); 30 quadros por segundo por padrão; as cores aleatórias evitam fundos azuis foscos, tons quase iguais e amarelo berrante. Um <b>temporizador de desligamento</b> (Automatismos); a <b>notificação</b> tem botões ⏮ ⏭ 🎲, − e + para o <b>brilho cintilante</b> (de 10 em 10 %), Abrir e Parar; a caixa <b>Usar este app como controle remoto</b> transforma um telefone no controle do outro; o controle de cintilação dos ambientes rápidos e do Aleatório começa em <b>50 %</b>. O aleatório e os ambientes rápidos escolhem agora sobretudo entre mais de 40 <b>harmonias de cores</b> (suaves, vivas, verde e vermelho para o Natal); os fundos ficam apagados ou bem acesos; os efeitos de faixas já não têm cintilação em onda; o botão da notificação liga ou desliga de verdade a árvore, mesmo fora do horário até a próxima troca de faixa (verde se aceso, vermelho se apagado, como o temporizador) sem fechar o app.</p>
+<p><b>Novidades da 1.06</b>: o botão <b>✨ Ambiente rápido</b> (e o cartão que abre ao iniciar) acende a árvore com um toque com um ambiente — Natal, Ano Novo, Calmo, Dinâmico, Festa, Aleatório ou Modo DJ — que toca em ciclo por pelo menos 5 horas. Os horários também escolhem os <b>dias da semana</b> e podem ser duplicados. Cerca de vinte efeitos (neve, fogo, chuva, balões, cortina de palco…) têm uma <b>direção</b> à escolha. O <b>Tetris</b> é um jogo de verdade, jogado com perfeição e nas cores clássicas. Os efeitos da família <b>Música</b> (que usam o microfone) não saem mais ao acaso, a menos que você os marque. Um <b>Registro</b> (aba Ajustes) anota as paradas inesperadas do app e as perdas de conexão.</p>
 <p><b>Para o celular não encerrar o app</b>: bloqueie-o na lista de apps recentes (toque no ícone do app e depois em <b>Manter aberto</b>, ou no cadeado), adicione-o aos apps que nunca entram em repouso (Samsung: Bateria, Limites de uso em segundo plano) e deixe a bateria do app em <b>Sem restrições</b>. Isso reduz muito as paradas sem sempre eliminá-las: o Registro mostra se o app foi parado.</p>
 <h3>Importante: o show é enviado ao vivo</h3>
-<p>O Sapin Studio envia o show quadro a quadro ao pisca-pisca: nada é guardado na memória dele. Por isso o telefone precisa ficar ligado, com o app aberto e no mesmo Wi-Fi do pisca-pisca. Se ele parar ou perder o Wi-Fi, o pisca-pisca congela no último quadro e depois pode voltar ao seu próprio modo salvo no app Twinkly (não é garantido).</p>
+<p>Ao vivo, o Sapin Studio envia o show quadro a quadro ao pisca-pisca: nada é guardado na memória dele. Por isso o telefone precisa ficar ligado, com o app aberto e no mesmo Wi-Fi do pisca-pisca. Se ele parar ou perder o Wi-Fi, o pisca-pisca congela no último quadro e depois pode voltar ao seu próprio modo salvo no app Twinkly (não é garantido). A única exceção é o <b>Show guardado na árvore</b>, que as luzes tocam sem celular.</p>
 <h3>Se algo der errado</h3>
-<p><b>Travadas ou «Pisca-pisca inacessível»</b>: chegue mais perto do roteador, feche o app Twinkly e veja o cartão Diagnóstico (aba Pisca-piscas). <b>Os efeitos não seguem a árvore</b>: refaça o mapeamento 3D no app Twinkly. <b>Sem reação à música</b>: verifique a permissão do microfone, aproxime o telefone da caixa de som, aumente a sensibilidade.</p>
+<p><b>Travadas ou «Pisca-pisca inacessível»</b>: chegue mais perto do roteador, feche o app Twinkly e veja o cartão Diagnóstico (aba Ajustes, Ferramentas e versão). <b>Os efeitos não seguem a árvore</b>: refaça o mapeamento 3D no app Twinkly. <b>Sem reação à música</b>: verifique a permissão do microfone, aproxime o telefone da caixa de som, aumente a sensibilidade.</p>
 <h3>Saúde</h3>
 <p>Efeitos muito rápidos (Estroboscópio, flashes, modo DJ) podem incomodar pessoas fotossensíveis ou epiléticas. Os ajustes são salvos automaticamente.</p>
 </div>
 <div data-l="it"><h2>Benvenuto in Sapin Studio</h2>
 <p>Sapin Studio comanda le tue luci Twinkly da questo telefono, con effetti 3D che seguono la forma reale del tuo albero. Tutto resta sul tuo Wi-Fi: nessun account, nessun cloud.</p>
 <h3>Avvio rapido</h3>
-<p>1. Scheda <b>Luci</b> → <b>Cerca le mie luci</b>. 2. Tocca il grande pulsante rosso <b>Accendi sull'albero</b>. 3. Scegli un effetto nella scheda <b>Effetti</b>, oppure lascia fare al <b>Caso</b>.</p>
+<p>1. Scheda <b>Impostazioni</b> → <b>Cerca le mie luci</b>. 2. Tocca il grande pulsante rosso <b>Accendi l'albero</b>. 3. Scegli un effetto nella scheda <b>Effetti</b>, oppure crea una lista casuale in <b>In diretta</b>.</p>
+<p><b>Le schede</b>: <b>Effetti</b> (<b>Scegli</b> per l'effetto, <b>Regola</b> per colori, cursori e livelli), <b>I miei effetti</b>, <b>In diretta</b>, <b>Nell'albero</b>, <b>Musica</b> e <b>Impostazioni</b>. <b>In diretta</b> 📱: riprodotto dal telefono, l'app deve restare aperta. <b>Nell'albero</b> 🎄: riprodotto dall'albero da solo, puoi chiudere l'app.</p>
 <h3>Nel visualizzatore (in alto)</h3>
 <p><b>❓ Aiuto</b> apre questa pagina. <b>🌐</b> cambia la lingua. Sotto l'anteprima, la riga <b>In corso</b> mostra il nome dell'effetto. Finché il pulsante rosso non diventa verde vedi solo l'anteprima sul telefono: l'albero vero non è ancora comandato.</p>
 <h3>1. Collegare le luci</h3>
 <p>Configura prima le luci una volta con l'app ufficiale Twinkly (connessione Wi-Fi e mappatura 3D dell'albero, così gli effetti ne seguono la forma). Poi: telefono sullo <b>stesso Wi-Fi</b> delle luci, app Twinkly <b>chiusa</b>, quindi <b>Cerca le mie luci</b> (fino a 20 secondi). Più luci vengono unite in un solo albero.</p>
 <p>Non trova nulla? Controlla che non sia un Wi-Fi «ospiti» e che le luci siano alimentate. Alcuni router bloccano la ricerca: scrivi allora l'indirizzo IP delle luci (nell'elenco dei dispositivi del router) nel campo <b>o indirizzo IP</b> e tocca <b>Aggiungi</b>. Puoi invertire alto/basso o davanti/dietro se l'albero è capovolto.</p>
 <h3>2. Effetti</h3>
-<p>Tocca un effetto per provarlo. Le famiglie e ★ Preferiti filtrano l'elenco. Puoi <b>sovrapporre livelli</b> e scegliere la <b>mescolanza</b>. Per ogni effetto: <b>colori</b> (+ per aggiungerne uno, nero consentito, minimo 2 per le sfumature), <b>cursori</b>, <b>punto di partenza</b>, <b>orientamento</b>, <b>sfondo</b> e <b>Scintille aggiunte</b> (punti che lampeggiano, del colore che vuoi). 🎲 dà un'impostazione casuale. <b>⭐ Salva</b> conserva l'effetto con tutte le impostazioni in I miei effetti. Scorri dal bordo destro: quella zona non ha cursori, così non ne sposti uno per sbaglio.</p>
-<h3>3. Caso</h3>
-<p>Spunta le famiglie (o effetto per effetto, con Tutti / Nessuno) da cui pescare. Gli indicatori regolano la quota di scintille, l'atmosfera calma o dinamica e le transizioni. <b>Un effetto a caso</b> ne crea uno solo; <b>Crea e avvia</b> costruisce un'intera playlist (fino a 300 effetti).</p>
-<h3>4. I miei effetti e Lista</h3>
-<p><b>I miei effetti</b> raccoglie ciò che hai salvato. ☆ = preferito generale, 🎵 = preferito riservato alla musica; entrambi sono usabili in Caso e nella modalità DJ. <b>Lista</b>: Avvia, Precedente / Successivo, durata di ogni effetto (o la stessa per tutti), transizioni, mescola, in ripetizione e salvataggio della lista.</p>
+<p>Tocca un effetto per provarlo. <b>Tutti</b> mostra gli effetti senza quelli musicali, <b>Effetti musicali</b> quelli che seguono il suono; anche ★ Preferiti e 🎵 Preferiti musica filtrano l'elenco. Puoi <b>sovrapporre livelli</b> e scegliere la <b>mescolanza</b>. Per ogni effetto: <b>colori</b> (+ per aggiungerne uno, nero consentito, minimo 2 per le sfumature), <b>cursori</b>, <b>punto di partenza</b>, <b>orientamento</b>, <b>sfondo</b> e <b>Scintille aggiunte</b> (punti che lampeggiano, del colore che vuoi). 🎲 dà un'impostazione casuale. <b>💾 Salva</b> conserva l'effetto con tutte le impostazioni in I miei effetti. Scorri dal bordo destro: quella zona non ha cursori, così non ne sposti uno per sbaglio.</p>
+<h3>3. Liste casuali</h3>
+<p>Scheda <b>In diretta</b>, <b>Crea una lista casuale</b>. Spunta le famiglie (o effetto per effetto, con Tutti / Nessuno) da cui pescare. Gli indicatori regolano la quota di scintille, l'atmosfera calma o dinamica e le transizioni. <b>Un effetto a caso</b> ne crea uno solo; <b>Crea e avvia</b> costruisce un'intera playlist (fino a 300 effetti).</p>
+<h3>4. I miei effetti, In diretta e Nell'albero</h3>
+<p><b>I miei effetti</b> raccoglie ciò che hai salvato. Per tenere l'effetto in riproduzione, con colori e impostazioni, tocca <b>💾</b> in alto, accanto al suo nome: funziona in tutte le schede, durante una lista o in modalità DJ. ☆ = preferito generale, 🎵 = preferito riservato alla musica; entrambi sono usabili nelle liste casuali e nella modalità DJ. <b>In diretta</b>: Avvia, Precedente / Successivo, durata di ogni effetto (o la stessa per tutti), transizioni, mescola, in ripetizione e salvataggio della lista.</p>
+<p><b>Schermate più corte</b>: nella lista, nello spettacolo e in I miei effetti, ogni effetto sta su una riga; toccala (o <b>⋯</b>) per le impostazioni. <b>✏️ Rinomina</b> cambia il nome di un effetto salvato o dello spettacolo. Un <b>?</b> apre la spiegazione di un'impostazione.</p>
+<p><b>Spettacolo salvato nell'albero</b> (scheda Nell'albero): aggiungi l'effetto in corso o quelli di <b>I miei effetti</b> (salvali prima con <b>💾</b>, in alto), scegli la lunghezza del ciclo e quanto dura ognuno, poi <b>Salva nell'albero</b>. La <b>transizione</b> verso l'effetto successivo è facoltativa; occupa un filmato nella memoria, come un effetto. Le ghirlande lo riproducono da sole: puoi chiudere l'app. <b>Avvia</b> e <b>Ferma lo spettacolo</b> funzionano anche più tardi, e <b>Cancella la memoria</b> svuota le ghirlande, compresi gli effetti dell'app Twinkly. L'app Twinkly potrebbe non mostrare questo spettacolo. Un effetto che si costruisce fa sempre giri interi: il ciclo e la durata vengono adattati il più vicino possibile alla tua scelta, per non tagliarlo a metà. <b>🎲 Spettacolo casuale</b> riempie la lista solo con <b>I miei effetti</b>: ne serve almeno uno, e una stella ☆ Preferito non basta. Sceglie senza superare la durata massima né la memoria delle ghirlande, il cui massimo è mostrato. Più i cicli sono brevi, più ce ne stanno. Puoi chiedere il massimo di effetti o un numero preciso; se serve, i cicli vengono accorciati. Le ghirlande riproducono solo un certo numero di filmati di seguito: in <b>Memoria e limiti</b>, <b>Misura la memoria</b> lo trova (tutta la memoria viene cancellata). Se un invio viene rifiutato, l'app dice cosa ha bloccato e propone di tenere ciò che è passato. Questi cicli non reagiscono alla musica e gli orari dell'app non li comandano. Se la memoria è piena, l'app chiede prima di cancellare gli effetti dell'app Twinkly. <b>I miei spettacoli</b> conserva più spettacoli con il loro nome; sono anche nel backup completo. Quando l'albero va da solo, il pulsante grande in alto lo indica e un tocco riprende la diretta.</p>
+<p><b>Chiudi completamente l'app</b> (in fondo alla scheda Impostazioni) ferma tutto: motore, notifica e orari. Solo uno spettacolo salvato nell'albero continua. Anche la notifica espansa ha un pulsante per chiudere completamente l'app (in francese).</p>
+<p><b>Timer dell'albero</b> (scheda Nell'albero): un'ora di accensione e una di spegnimento, uguali ogni giorno, salvate nelle ghirlande. Funziona anche con l'app chiusa, per lo spettacolo. Le fasce orarie della scheda Impostazioni servono per la diretta, con l'app aperta. <b>Regola tutti gli effetti</b> cambia in un colpo solo ciclo, durata e transizione.</p>
 <h3>5. Musica e modalità DJ</h3>
 <p>Il microfono si attiva da solo (consentilo la prima volta) quando avvii la modalità DJ o un effetto della famiglia Musica: il telefono ascolta la cassa, quindi mettilo proprio accanto. Gli effetti della famiglia Musica seguono il ritmo. La <b>modalità DJ</b> sceglie gli effetti da sola in base a volume e tempo, con tre indicatori semplici (velocità, luminosità, durata media di un effetto da 5 a 90 secondi; il cambio avviene su un basso forte o un drop); abbassa la <b>Sensibilità</b> se tutto si scatena, alzala se non si muove nulla.</p>
 <p>La <b>modalità DJ</b> attiva il microfono da sola e lo spegne quando la fermi; il regolatore di <b>Sensibilità</b> è subito sotto il pulsante.</p>
@@ -8620,18 +13354,21 @@ nav i{display:block;font-style:normal;font-size:20px}
 <p>• Oppure un'<b>app del Play Store</b> che tiene lo schermo acceso.</p>
 <p>Lascia il telefono collegato alla corrente. Se la musica si ferma quando lo schermo si blocca, consenti a Sapin Studio di funzionare senza restrizioni nelle impostazioni della batteria.</p>
 <h3>6. Fasce orarie e modalità notte</h3>
-<p>Nella scheda <b>Luci</b>, la carta <b>Fasce orarie</b> programma il tuo albero. Aggiungi fasce «dalle … alle …» in modalità <b>Giorno</b> (luminosità normale) o <b>Notte</b> (luminosità regolabile con <b>Luminosità notturna</b>). Fuori da tutte le fasce l'albero è spento. Esempio: 07:00–23:00 Giorno → l'albero si accende alle 7 e si spegne alle 23; aggiungi 23:00–07:00 Notte per una luce notturna soffusa. Sono ammesse fasce che superano la mezzanotte. Il telefono deve restare acceso e collegato alla corrente, con l'app aperta.</p>
-<p><b>Telecomando</b>: nella scheda <b>Luci</b>, attiva <b>Telecomando</b> e scegli un codice a 4 cifre. Su un altro dispositivo con lo stesso Wi-Fi (iPhone, tablet, computer) apri nel browser l'indirizzo mostrato e digita il codice. Il telefono Android resta il motore: deve restare acceso con l'app aperta (ed è lui ad ascoltare la musica in modalità DJ). Attivalo solo su un Wi-Fi fidato. In fondo alla scheda vedi la <b>versione</b> e un pulsante per <b>cercare aggiornamenti</b>.</p>
-<p><b>Novità</b>: il pulsante <b>Riduci</b> sotto l'anteprima la comprime e la ferma per risparmiare batteria. I blocchi <b>Effetto</b>, <b>Impostazioni</b> e <b>Scintillii</b> si comprimono con un tocco. Gli <b>scintillii</b> hanno più colori (mescolati o uno dopo l'altro), uno stile (casuale, scansione, onda, pulsazioni) e un cursore di morbidezza. Ogni <b>fascia oraria</b> sceglie Giorno o Notte e avvia la playlist, la modalità DJ o nient'altro; le fasce non possono sovrapporsi e la lista riprende da dove si era fermata. Viene mostrata la durata totale della lista, e la carta <b>Effetti e liste</b> (scheda Luci) esporta o importa preferiti e liste in un file.</p>
-<p><b>Inoltre</b>: <b>Colore fisso</b> mostra uno o più colori senza muoversi (respiro a 0). Ogni effetto ha la sua <b>luminosità</b>: abbassala per far risaltare gli scintillii. La <b>Clessidra liquida</b> scorre dal centro, a filo o a gocce. Nella scheda Luci: <b>Accendi automaticamente all'avvio</b>, <b>Backup completo</b> e <b>Generatore di GIF</b>. Le liste arrivano a 1000 effetti e una luce scollegata si riconnette da sola.</p>
+<p>Nella scheda <b>Impostazioni</b>, la carta <b>Fasce orarie</b> programma il tuo albero. Aggiungi fasce «dalle … alle …» in modalità <b>Giorno</b> (luminosità normale) o <b>Notte</b> (luminosità regolabile con <b>Luminosità notturna</b>). Fuori da tutte le fasce l'albero è spento. Esempio: 07:00–23:00 Giorno → l'albero si accende alle 7 e si spegne alle 23; aggiungi 23:00–07:00 Notte per una luce notturna soffusa. Sono ammesse fasce che superano la mezzanotte. Il telefono deve restare acceso e collegato alla corrente, con l'app aperta.</p>
+<p><b>Telecomando</b>: nella scheda <b>Impostazioni</b>, attiva <b>Telecomando</b> e scegli un codice a 4 cifre. Su un altro dispositivo con lo stesso Wi-Fi (iPhone, tablet, computer) apri nel browser l'indirizzo mostrato e digita il codice. Il telefono Android resta il motore: deve restare acceso con l'app aperta (ed è lui ad ascoltare la musica in modalità DJ). Attivalo solo su un Wi-Fi fidato. In fondo alla scheda vedi la <b>versione</b> e un pulsante per <b>cercare aggiornamenti</b>.</p>
+<p><b>Novità</b>: il pulsante <b>Riduci</b> sotto l'anteprima la comprime e la ferma per risparmiare batteria. I blocchi <b>Effetto</b>, <b>Impostazioni</b> e <b>Scintillii</b> si comprimono con un tocco. Gli <b>scintillii</b> hanno più colori (mescolati o uno dopo l'altro), un <b>colore su misura</b> con il pulsante +, uno stile (casuale, scansione, onda, pulsazioni) e un cursore di morbidezza. Ogni <b>fascia oraria</b> sceglie Giorno o Notte e avvia la playlist, la modalità DJ o nient'altro; se due fasce si sovrappongono, vince la più luminosa, e la lista riprende da dove si era fermata. Viene mostrata la durata totale della lista, e la carta <b>Effetti e liste</b> (scheda Impostazioni) esporta o importa preferiti e liste in un file.</p>
+<p><b>Inoltre</b>: <b>Colore fisso</b> mostra uno o più colori senza muoversi (respiro a 0). Ogni effetto ha la sua <b>luminosità</b>: abbassala per far risaltare gli scintillii. La <b>Clessidra liquida</b> scorre dal centro, a filo o a gocce. Nella scheda Impostazioni: <b>Accendi automaticamente all'avvio</b>, <b>Backup completo</b> e <b>Generatore di GIF</b>. Le liste arrivano a 1000 effetti e una luce scollegata si riconnette da sola.</p>
+<p><b>Novità della 1.10</b>: <b>54 nuovi effetti</b> nella famiglia «Magia 3D», disegnati nel volume dell'albero: drago, pianeti, portale, fenice, bacchetta, stella in cima, brina, balletto di fate, ed effetti che si costruiscono (nastro, tela, torre, giostra). Gli ultimi usano grandi masse: razzo, pendolo gigante, marea, valanga, molla. Il cursore <b>Intensità dei colori</b> (scheda Impostazioni, Luminosità) toglie il bianco nascosto nei colori pallidi, anche per liste e preferiti già salvati. Due luci sovrapposte mantengono il colore invece di diventare bianche. <b>Sempre in 3D</b>: treno di Natale, sciame di stelle, e 25 nuovi accostamenti di colori vivaci. <b>Meno scatti</b>: nessun'altra attività può più infilarsi tra le parti di un fotogramma. La cadenza è <b>automatica</b>, appena sotto quella annunciata dalle ghirlande: il cursore dei fotogrammi al secondo sparisce. Anche: costumi di Natale, maglione di Natale, albero innevato, candela gigante, lecca-lecca gigante. E due burloni: un albero brillo e una miccia che fa «puf» prima di esplodere davvero. A caso e nelle atmosfere, molti effetti ora ricevono <b>4 o 5 colori</b>, a volte 7.</p>
+<p><b>Il gioco Sapinova</b>: tocca cinque volte l'albero nell'anteprima, o vai nella scheda Impostazioni, Strumenti e versione. In diretta (o come telecomando), il tuo vero albero reagisce alla partita: tiri, esplosioni, vite perse, vittoria. Se l'albero non è in diretta, Sapin Studio si chiude mentre giochi, salvo se l'accesso remoto o gli orari ne hanno bisogno. Uno spettacolo salvato nell'albero continua.</p>
+<p><b>Novità della 1.09</b>: <b>animazioni più regolari</b>. Lo schermo chiede al motore solo ciò che è cambiato, il salvataggio delle impostazioni non blocca più le immagini, l'invio alle ghirlande ha la precedenza su tutto e la pulizia della memoria avviene una volta al minuto, a metà di un effetto. Le <b>tinte pallide sono più colorate</b>, soprattutto i rosa, per distinguersi bene dal bianco. In <b>modalità telecomando</b>, se l'altro telefono non si trova, l'app lo spiega e permette di riprovare o di uscire da questa modalità. Ogni fotogramma parte ora <b>all'ora esatta</b>, preparato un decimo di secondo prima. I <b>bordi morbidi</b> (scheda Impostazioni, Luminosità, togli la spunta per confrontare) fanno scivolare le fasce da un LED all'altro. Il test di fluidità misura gli invii reali e l'anteprima è più fluida, soprattutto sul telecomando.</p>
 <p><b>Novità della 1.08</b>: L'app <b>disturba meno le ghirlande</b> durante l'animazione (un controllo al minuto) e chiede ad Android un Wi-Fi più reattivo a schermo acceso, per ridurre i piccoli scatti. Le <b>fasce larghe e attaccate</b> (senza spazi neri) escono più spesso. <b>67 nuove armonie vivaci</b> (anche blu profondi a piena luminosità) (magenta e turchese, arancio e viola…): una scelta casuale su due è ora decisa e luminosa.</p>
-<p><b>Novità della 1.07</b>: un blocco <b>Luminosità</b> (globale e notturna) nella scheda Ghirlande; il cursore dei <b>fotogrammi al secondo</b> va da 10 a 60 (30 di default); un pulsante <b>Testa la fluidità</b> nella Diagnostica; 30 effetti meno riusciti sono stati rimossi e una famiglia <b>Speciali</b> (Conto alla rovescia, Aurora boreale, Torta di compleanno, Equalizzatore, Regali) non viene mai estratta a caso; le atmosfere rapide hanno un cursore di <b>scintillii</b> e gli scintillii casuali sono più nitidi, spesso bianchi o dorati. Le fasce orarie possono sovrapporsi (vince la più luminosa) e una nuova fascia parte senza giorni selezionati; i pulsanti ⏮ ⏭ sono sempre visibili; un <b>conto alla rovescia automatico</b> parte il 31 dicembre a mezzanotte (blocco Automazioni); 30 fotogrammi al secondo di default; i colori casuali evitano sfondi blu spenti, tonalità quasi uguali e giallo acceso. Un <b>timer di spegnimento</b> (Automatismi); la <b>notifica</b> ha i pulsanti ⏮ ⏭ 🎲, − e + per lo <b>scintillio</b> (a passi del 10 %), Apri e Ferma; la casella <b>Usa questa app come telecomando</b> trasforma un telefono nel telecomando dell'altro; il cursore dello scintillio delle atmosfere rapide e di Casuale parte da <b>50 %</b>. Il casuale e le atmosfere rapide pescano ora soprattutto fra oltre 40 <b>armonie di colori</b> (morbide, decise, verde e rosso per Natale); gli sfondi sono spenti o ben accesi; gli effetti a fasce non hanno più scintillio a onda; il pulsante della notifica accende o spegne davvero l'albero, anche fuori fascia fino al prossimo cambio (verde se acceso, rosso se spento, come il timer) senza chiudere l'app.</p>
-<p><b>Novità della 1.06</b>: il pulsante <b>✨ Atmosfera rapida</b> (e la scheda che si apre all'avvio) accende l'albero con un tocco con un'atmosfera — Natale, Capodanno, Calmo, Dinamico, Festa, Casuale o Modalità DJ — che gira in ciclo per almeno 5 ore. Le fasce orarie scelgono anche i <b>giorni della settimana</b> e si possono duplicare. Una ventina di effetti (neve, fuoco, pioggia, palloncini, sipario…) hanno una <b>direzione</b> a scelta. Il <b>Tetris</b> è un vero gioco, giocato alla perfezione e con i colori classici. Gli effetti della famiglia <b>Musica</b> (che usano il microfono) non vengono più estratti a caso, salvo che tu li selezioni. Un <b>Registro</b> (scheda Luci) annota gli arresti imprevisti dell'app e le perdite di connessione.</p>
+<p><b>Novità della 1.07</b>: un blocco <b>Luminosità</b> (globale e notturna) nella scheda Impostazioni; il cursore dei <b>fotogrammi al secondo</b> va da 10 a 60 (30 di default); un pulsante <b>Testa la fluidità</b> nella Diagnostica; 30 effetti meno riusciti sono stati rimossi e una famiglia <b>Speciali</b> (Conto alla rovescia, Aurora boreale, Torta di compleanno, Equalizzatore, Regali) non viene mai estratta a caso; le atmosfere rapide hanno un cursore di <b>scintillii</b> e gli scintillii casuali sono più nitidi, spesso bianchi o dorati. Le fasce orarie possono sovrapporsi (vince la più luminosa) e una nuova fascia parte senza giorni selezionati; i pulsanti ⏮ ⏭ sono sempre visibili; un <b>conto alla rovescia automatico</b> parte il 31 dicembre a mezzanotte (blocco Automazioni); 30 fotogrammi al secondo di default; i colori casuali evitano sfondi blu spenti, tonalità quasi uguali e giallo acceso. Un <b>timer di spegnimento</b> (Automatismi); la <b>notifica</b> ha i pulsanti ⏮ ⏭ 🎲, − e + per lo <b>scintillio</b> (a passi del 10 %), Apri e Ferma; la casella <b>Usa questa app come telecomando</b> trasforma un telefono nel telecomando dell'altro; il cursore dello scintillio delle atmosfere rapide e di Casuale parte da <b>50 %</b>. Il casuale e le atmosfere rapide pescano ora soprattutto fra oltre 40 <b>armonie di colori</b> (morbide, decise, verde e rosso per Natale); gli sfondi sono spenti o ben accesi; gli effetti a fasce non hanno più scintillio a onda; il pulsante della notifica accende o spegne davvero l'albero, anche fuori fascia fino al prossimo cambio (verde se acceso, rosso se spento, come il timer) senza chiudere l'app.</p>
+<p><b>Novità della 1.06</b>: il pulsante <b>✨ Atmosfera rapida</b> (e la scheda che si apre all'avvio) accende l'albero con un tocco con un'atmosfera — Natale, Capodanno, Calmo, Dinamico, Festa, Casuale o Modalità DJ — che gira in ciclo per almeno 5 ore. Le fasce orarie scelgono anche i <b>giorni della settimana</b> e si possono duplicare. Una ventina di effetti (neve, fuoco, pioggia, palloncini, sipario…) hanno una <b>direzione</b> a scelta. Il <b>Tetris</b> è un vero gioco, giocato alla perfezione e con i colori classici. Gli effetti della famiglia <b>Musica</b> (che usano il microfono) non vengono più estratti a caso, salvo che tu li selezioni. Un <b>Registro</b> (scheda Impostazioni) annota gli arresti imprevisti dell'app e le perdite di connessione.</p>
 <p><b>Perché il telefono non chiuda l'app</b>: bloccala nell'elenco delle app recenti (tocca l'icona dell'app poi <b>Mantieni aperta</b>, o il lucchetto), aggiungila alle app che non vanno mai in sospensione (Samsung: Batteria, Limiti di utilizzo in background) e imposta la batteria dell'app su <b>Senza restrizioni</b>. Riduce molto gli arresti senza sempre eliminarli: il Registro ti dirà se l'app è stata fermata.</p>
 <h3>Importante: lo spettacolo viene inviato in diretta</h3>
-<p>Sapin Studio invia lo spettacolo fotogramma per fotogramma alle luci: nella loro memoria non viene salvato nulla. Il telefono deve quindi restare acceso, con l'app aperta e sullo stesso Wi-Fi delle luci. Se si ferma o perde il Wi-Fi, le luci si bloccano sull'ultimo fotogramma e poi possono tornare alla propria modalità salvata nell'app Twinkly (non è garantito).</p>
+<p>In diretta, Sapin Studio invia lo spettacolo fotogramma per fotogramma alle luci: nella loro memoria non viene salvato nulla. Il telefono deve quindi restare acceso, con l'app aperta e sullo stesso Wi-Fi delle luci. Se si ferma o perde il Wi-Fi, le luci si bloccano sull'ultimo fotogramma e poi possono tornare alla propria modalità salvata nell'app Twinkly (non è garantito). L'unica eccezione è lo <b>Spettacolo salvato nell'albero</b>, che le luci riproducono senza telefono.</p>
 <h3>Se qualcosa non va</h3>
-<p><b>Scatti o «Luce non raggiungibile»</b>: avvicinati al router, chiudi l'app Twinkly e guarda la scheda Diagnostica (scheda Luci). <b>Gli effetti non seguono l'albero</b>: rifai la mappatura 3D nell'app Twinkly. <b>Nessuna reazione alla musica</b>: controlla il permesso del microfono, avvicina il telefono alla cassa, aumenta la sensibilità.</p>
+<p><b>Scatti o «Luce non raggiungibile»</b>: avvicinati al router, chiudi l'app Twinkly e guarda la scheda Diagnostica (scheda Impostazioni, Strumenti e versione). <b>Gli effetti non seguono l'albero</b>: rifai la mappatura 3D nell'app Twinkly. <b>Nessuna reazione alla musica</b>: controlla il permesso del microfono, avvicina il telefono alla cassa, aumenta la sensibilità.</p>
 <h3>Salute</h3>
 <p>Gli effetti molto veloci (Stroboscopio, flash, modalità DJ) possono dare fastidio a persone fotosensibili o epilettiche. Le impostazioni vengono salvate automaticamente.</p>
 </div>
@@ -8693,7 +13430,7 @@ for(const [k,name,kind] of DJG){
   const text=()=>val.textContent=hi?lo.value+' → '+hi.value:lo.value+(kind==='seconds'?' s':' %');
   lo.oninput=()=>{text();};lo.onchange=send;
   if(hi){hi.oninput=text;hi.onchange=send;}
-  $('djg').append(el('div',{style:'margin-top:10px'},
+  $(k==='interval'||k==='flash'?'djg':'djfine').append(el('div',{style:'margin-top:10px'},
     el('label',null,name+' ',val),lo,
     ...(hi?[el('div',{textContent:'maximum',style:'font-size:12px;color:#8f95c0'}),hi]:[])));
 }
@@ -8721,12 +13458,13 @@ function djui(){
     d.lo.value=kind!=='range'?S.dj.g[k][1]:S.dj.g[k][0];
     if(d.hi)d.hi.value=S.dj.g[k][1];
     d.val.textContent=d.hi?d.lo.value+' → '+d.hi.value:d.lo.value+(kind==='seconds'?' s':' %');}
-  const groups=[...S.families,...[FAVN,FAVM].filter(k=>S.themes[k])];
-  $('djthemes').replaceChildren(...groups.map(n=>{
-    const on=S.dj.themes.includes(n);
+  const groups=[['Tous',S.families.filter(f=>f!=='Musique')],['Effets musicaux',['Musique']],
+    ...[FAVN,FAVM].filter(k=>S.themes[k]).map(k=>[k,[k]])];
+  $('djthemes').replaceChildren(...groups.map(([n,set])=>{
+    const on=S.dj.themes.includes(set[0]);
     return el('button',{className:on?'on':'',textContent:(on?'✓ ':'')+n,
-      onclick:()=>post({do:'dj',themes:on?S.dj.themes.filter(x=>x!==n)
-        :[...S.dj.themes,n]})});}));
+      onclick:()=>post({do:'dj',themes:on?S.dj.themes.filter(x=>!set.includes(x))
+        :[...S.dj.themes,...set]})});}));
 }
 function musicui(){
   djui();
@@ -8818,7 +13556,7 @@ function welcomePanel(){
     el('p',{textContent:'Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.'}),
     el('p',{textContent:'⚠️ Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l\'épilepsie photosensible.'}),
     el('div',{className:'row'},upd,el('span',{textContent:'Rechercher automatiquement les mises à jour'})),
-    el('p',{style:'font-size:13px;color:#a9aed0',textContent:'Au lancement, au plus une fois par jour, l\'appli lit sur GitHub le numéro de la dernière version. Rien n\'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l\'onglet Guirlandes.'}),
+    el('p',{style:'font-size:13px;color:#a9aed0',textContent:'Au lancement, au plus une fois par jour, l\'appli lit sur GitHub le numéro de la dernière version. Rien n\'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l\'onglet Réglages.'}),
     el('button',{textContent:'J\'ai compris, on commence',className:'on',onclick:async()=>{
       box.remove();await post({do:'welcome',autoupd:upd.checked});moodPanel(true);}})));
   document.body.append(box);
@@ -8865,26 +13603,25 @@ function randomSettings(){
 }
 function grid(){
   const now=S.layers[S.sel].effect;
-  $('families').replaceChildren(...['Tous','★ Favoris','🎵 Favoris musique',...S.families].map(f=>
+  $('families').replaceChildren(...['Tous','Effets musicaux','★ Favoris','🎵 Favoris musique'].map(f=>
     el('button',{className:f===family?'on':'',textContent:f,
       onclick:()=>{family=f;grid();}})));
   $('foldnow').textContent=(S.effects[now]?S.effects[now].icon+' ':'')+now;
   const starred=S.stars.includes(now);
-  $('star').textContent=starred?'★ Retirer « '+now+' » des favoris'
-    :'☆ Mettre « '+now+' » en favori';
+  $('star').textContent=starred?'★ Favori':'☆ Favori';
   $('star').className='grow'+(starred?' on':'');
   $('star').onclick=()=>post({do:'star',name:now});
   const musicStarred=S.music_stars.includes(now);
-  $('musicstar').textContent=musicStarred?'🎵 Retirer des favoris musique'
-    :'🎵 Ajouter aux favoris musique';
+  $('musicstar').textContent=(musicStarred?'🎵 ✓ ':'🎵 ')+tr('Favori musique');
   $('musicstar').className='grow'+(musicStarred?' on':'');
   $('musicstar').onclick=()=>post({do:'music_star',name:now});
-  const list=Object.entries(S.effects).filter(([n,v])=>family==='Tous'||
-    (family==='★ Favoris'?S.stars.includes(n):
-     family==='🎵 Favoris musique'?S.music_stars.includes(n):v.family===family));
+  const list=Object.entries(S.effects).filter(([n,v])=>
+    family==='★ Favoris'?S.stars.includes(n):
+    family==='🎵 Favoris musique'?S.music_stars.includes(n):
+    (v.family==='Musique')===(family==='Effets musicaux'));
   $('grid').replaceChildren(...list.map(([n,v])=>el('button',
     {className:n===now?'on':'',
-     onclick:()=>{editing=-1;post({do:'effect',name:n});$('fold_fx').classList.add('shut');}},
+     onclick:()=>{editing=-1;post({do:'effect',name:n});}},
     el('i',{textContent:v.icon}),(S.stars.includes(n)?'★ ':'')+(S.music_stars.includes(n)?'🎵 ':'')+n)));
   if(!list.length)$('grid').append(el('span',{textContent:'Aucun effet dans cette sélection.'}));
 }
@@ -8903,6 +13640,32 @@ function swatch(c,fn,on){
   const b=el('button',{className:'swatch'+(c==='rainbow'?' rb':'')+
     (on?' on':''),onclick:fn,title:c==='rainbow'?'Arc-en-ciel':c});
   if(c!=='rainbow')b.style.background=c;return b;
+}
+/* pastille choisie : une coche, lisible aussi sur le blanc et le jaune */
+function markOn(b,c){
+  if(!b.classList.contains('on'))return b;
+  const [x,y,z]=c[0]==='#'?[1,3,5].map(i=>parseInt(c.substr(i,2),16)):[0,0,0];
+  b.classList.add('tick');b.textContent='✓';
+  b.style.color=x*.3+y*.59+z*.11>140?'#111':'#fff';
+  if(c==='rainbow')b.style.textShadow='0 0 5px #000,0 0 3px #000';return b;
+}
+const dotsOf=list=>[...PRESETS.filter(c=>c!=='#000000'),...list.filter((c,i)=>!PRESETS.includes(c)&&list.indexOf(c)===i)];
+let sparkPick=false,sparkCur='';
+function sparkBars(){
+  $('sparkpick').hidden=!sparkPick;if(!sparkPick)return;
+  const paint=()=>{const h=Number($('shue').value),w=Number($('swhite').value);
+    $('swhite').style.background='linear-gradient(90deg,'+fromHue(h,0)+',#fff)';
+    const c=fromHue(h,w);$('sdot').style.background=c;return c;};
+  paint();
+  for(const id of ['shue','swhite']){const bar=$(id);
+    bar.oninput=()=>bubble(bar,paint());
+    bar.onpointerdown=bar.ontouchstart=()=>bubble(bar,paint());
+    bar.onpointerup=bar.onpointercancel=bar.ontouchend=bubbleHide;
+    bar.onchange=()=>{bubbleHide();const c=paint(),p=S.layers[S.sel];
+      const cur=p.sparkle_colors.length?p.sparkle_colors:[p.sparkle_color];
+      let n=sparkCur&&cur.includes(sparkCur)?cur.map(x=>x===sparkCur?c:x):[...cur,c];
+      n=n.filter((x,i)=>n.indexOf(x)===i);if(n.length>8)return;
+      sparkCur=c;param('sparkle_colors',n);};}
 }
 for(const [k,name,min,max,step] of SLIDERS){
   const text=el('span',{id:'l_'+k,textContent:name}),val=el('b');
@@ -8942,8 +13705,8 @@ function colors(){
   $('picker').hidden=editing<0;
   if(editing<0)return;
   const set=c=>param('colors',list.map((x,i)=>i===editing?c:x));
-  $('presets').replaceChildren(...PRESETS.map(c=>swatch(c,()=>set(c),
-    list[editing]===c)));
+  $('presets').replaceChildren(...PRESETS.map(c=>markOn(swatch(c,()=>set(c),
+    list[editing]===c),c)));
   const [h,w]=toHue(list[editing]);
   if(!hueDrag){$('hue').value=h;$('white').value=w;}
   const paint=()=>{const hv=Number($('hue').value),wv=Number($('white').value);
@@ -8981,6 +13744,12 @@ function micCheck(s){
     ||names.some(n=>S.effects[n]&&S.effects[n].family==='Musique');
   ensureMic(need);
 }
+let keptAt=0,keptSet=0;      // retour visible après un enregistrement
+const keepText=()=>S.playing||S.dj.on?"💾 Enregistrer l'effet en cours de lecture":"💾 Enregistrer l'effet que je règle";
+$('nowkeep').onclick=async()=>{
+  await post({do:'fav_save',name:''});keptAt=Date.now();show(S,true);
+  setTimeout(()=>show(S,true),1850);
+};
 function show(s,force){
   S=s;
   if(s.spark_pct!==undefined&&s.spark_pct!==gv.spark&&!sparkTimer)setSpark(s.spark_pct,false);
@@ -8988,10 +13757,17 @@ function show(s,force){
   if(s.spark_pct!==undefined&&window.AndroidRemote&&AndroidRemote.setSpark&&s.spark_pct!==window._sp_last){window._sp_last=s.spark_pct;try{AndroidRemote.setSpark(s.spark_pct);}catch(e){}}
   startUp();
   micCheck(s);
-  $('status').textContent=s.status;
+  const lost=s.status==='Appuie sur Chercher mes guirlandes.';   // un appui y mène
+  $('status').textContent=lost?'Aucune guirlande : touche ici pour la chercher ›':s.status;$('status').className=lost?'go':'';
   $('status').hidden=!s.status||/ réunies? : \d+ LED\.$/.test(s.status);
   const nowtxt=s.now.map(n=>(S.effects[n]?S.effects[n].icon+' ':'')+n).join(' + ');
-  $('nowname').textContent=nowtxt;$('nowbar').hidden=!nowtxt;
+  $('nowname').textContent=Date.now()<keptAt+1800?'✓ Enregistré dans Mes effets':nowtxt;$('nowbar').hidden=!nowtxt;
+  if(Date.now()>keptSet+1500)$('fav_save').textContent=keepText();
+  filmShow(s);
+  for(const c of ['check','memory','file'])$('cut_'+c).checked=(s.cuts||[]).includes(c);
+  if(!preHold){let i=0;PRE.forEach((n,k)=>{if(n<=s.preload)i=k});$('preload').value=i;preText(s.preload,s.fps);}
+  $('preloadr').textContent=s.preload>2?'Images prêtes : '+s.ready+' sur '+s.preload:'';
+  if(s.hits!==hitsSeen){hitsSeen=s.hits;fetch('/hits').then(x=>x.text()).then(x=>{$('hits').textContent=x}).catch(()=>{hitsSeen=-1});}
   $('perf').textContent='Images par seconde : '+s.perf.fps+' (objectif '+s.fps+') · calcul '
     +s.perf.calc+' ms par image · plus longue pause '+s.perf.worst+' ms · pauses de plus d\'une demi-seconde : '
     +s.perf.pauses+' · erreurs réseau : '+s.perf.neterr;
@@ -8999,12 +13775,12 @@ function show(s,force){
   $('djnow').textContent=!s.dj.on?'DJ arrêté.':'DJ actif · '+(s.dj.mode==='attente'
     ?'en attente de musique (ambiance douce)':'musique '+s.dj.mode+' (intensité '
     +s.dj.level+' %'+(s.dj.bpm?', '+s.dj.bpm+' battements/min':'')+')')+' · '+s.dj.now;
-  $('live').textContent=s.lit?'● Allumé sur le sapin (toucher pour arrêter)'
-    :'Allumer sur le sapin';
-  $('live').className=s.lit?'on':'';
+  const alone=!s.lit&&s.film.recorded&&!s.film.busy;     // le sapin joue sa mémoire
+  $('live').textContent=s.lit?'● Allumé · arrêter':alone?'🎄 Le sapin joue son spectacle':'Allumer le sapin';
+  $('live').className=s.lit?'on':alone?'alone':'';
   $('scan').disabled=s.busy;
-  const key=JSON.stringify([s.layers,s.sel,s.items,s.index,s.playing,s.lights,
-    s.favorites,s.previewing,s.shows,s.stars,s.music_stars,s.music.react,s.music.gain,s.dj.on,s.dj.themes,s.dj.g]);
+  const key=JSON.stringify([s.layers,s.sel,s.rev,s.index,s.playing,s.lights,
+    s.previewing,s.music.react,s.music.gain,s.dj.on,s.dj.themes,s.dj.g]);
   if(!force&&key===shown)return;
   shown=key;
   const p=s.layers[s.sel],info=s.effects[p.effect];
@@ -9015,7 +13791,8 @@ function show(s,force){
   if(s.layers.length<3)chips.push(el('button',{textContent:'+ Calque',
     onclick:()=>post({do:'layer_add'})}));
   $('layers').replaceChildren(...chips);
-  $('moderow').hidden=s.sel===0;
+  $('moderow').hidden=s.sel===0;$('laynow').textContent=s.layers.length;
+  $('pickhint').hidden=s.layers.length<2;$('pickhint').textContent=tr('Tu choisis l\'effet du calque '+(s.sel+1));
   fill('mode',s.modes);fill('direction',info.orient||s.directions);
   fill('origin',s.origins);fill('flow',s.flows);
   $('flow').value=p.flow;$('w_flow').hidden=!info.flow;
@@ -9034,8 +13811,8 @@ function show(s,force){
   $('bgbox').hidden=s.sel>0||(['Bandes de couleurs','Dégradé qui défile',
     "Sucre d'orge",
     'Culbuto','Couleur fixe'].includes(p.effect)&&!p.colors.includes('#000000'));
-  $('bgcolors').replaceChildren(...PRESETS.filter(c=>c!=='#000000').map(c=>
-    swatch(c,()=>post({do:'param',key:'bg_color',value:c}),p.bg_color===c)));
+  $('bgcolors').replaceChildren(...dotsOf([p.bg_color]).map(c=>
+    markOn(swatch(c,()=>post({do:'param',key:'bg_color',value:c}),p.bg_color===c),c)));
   $('sparkopts').hidden=!p.sparkle;$('w_spark_fade').hidden=!p.sparkle;
   fill('spark_cmode',s.spark_cmodes);fill('spark_style',s.spark_styles);
   fill('spark_dir',s.directions);
@@ -9043,21 +13820,26 @@ function show(s,force){
   $('spark_dir').value=p.spark_dir;
   $('w_spark_dir').hidden=!['Balayage','Vague'].includes(p.spark_style);
   const scur=p.sparkle_colors.length?p.sparkle_colors:[p.sparkle_color];
-  $('sparkcolors').replaceChildren(...PRESETS.filter(c=>c!=='#000000').map(c=>
-    swatch(c,()=>{const n=scur.includes(c)?scur.filter(x=>x!==c):[...scur,c];
+  const plus=el('button',{className:'swatch'+(sparkPick?' on':''),textContent:'+',title:tr('Couleur sur mesure'),
+    onclick:()=>{sparkPick=!sparkPick;sparkCur='';$('shue').value=0;$('swhite').value=0;show(S,true);}});
+  sparkBars();
+  $('sparkcolors').replaceChildren(...dotsOf(scur).map(c=>
+    markOn(swatch(c,()=>{const n=scur.includes(c)?scur.filter(x=>x!==c):[...scur,c];
       if(n.length)post({do:'param',key:'sparkle_colors',value:n});},
-      scur.includes(c))));
+      scur.includes(c)),c)),...(scur.length<8||sparkPick?[plus]:[]));
   $('rainbow').checked=p.rainbow;
   colors();
   $('bright').value=s.bright;
   $('bright').previousElementSibling.lastChild.textContent=s.bright+' %';
   for(const k of ['loop'])$(k).checked=s[k];
-  if(document.activeElement!==$('fps'))$('fps').value=s.fps;
-  $('fpsval').textContent=s.fps;
+  $('soft').checked=!!s.soft;
+  if(document.activeElement!==$('sendmode'))$('sendmode').value=s.sendmode;
+  if(document.activeElement!==$('vivid')){$('vivid').value=s.vivid;$('vividv').textContent=s.vivid+' %';}
+  $('fpsval').textContent=s.fps+' '+tr('images par seconde');
   const fd=$('fpsdecl');fd.hidden=!(s.framerates&&s.framerates.length);
   if(!fd.hidden)fd.textContent='Cadence annoncée par tes guirlandes : '+s.framerates.join(' · ')+' images par seconde';
   const act=(text,a)=>el('button',{textContent:text,onclick:()=>post(a())});
-  const lkey=JSON.stringify([s.items,s.playing,s.index,s.previewing,s.transitions,listShow]);
+  const lkey=JSON.stringify([s.items,s.playing,s.index,s.previewing,s.transitions,listShow,openItem]);
   if(lkey!==window.lastList){window.lastList=lkey;
   $('items').replaceChildren(...s.items.slice(0,listShow).flatMap((it,i)=>{
     const now=s.playing&&i===s.index;
@@ -9078,13 +13860,16 @@ function show(s,force){
     const time=el('input',{type:'number',min:3,value:it.duration});
     time.style.width='80px';
     time.onchange=()=>post({do:'item',i,change:{duration:time.value}});
-    const card=el('div',{className:'card'},
-      el('div',{textContent:(now?'▶ ':'')+(i+1)+'. '+it.names.join(' + ')}),
+    const on=openItem===i;
+    const card=el('div',{className:'card line'},lineHead((now?'▶ ':'')+(i+1)+'. '+it.names.join(' + '),
+      [it.duration+' s',it.transition],on,()=>{openItem=on?-1:i;show(S,true);}));
+    if(on)card.append(trans,
       el('div',{className:'row'},time,el('span',{className:'grow',
-        textContent:'secondes'}),act('↑',()=>({do:'up',i})),
-        act('↓',()=>({do:'down',i})),
-        act('✕',()=>({do:'delete',i}))));
-    return [trans,card];}));
+        textContent:'secondes'}),
+        el('button',{textContent:'↑',onclick:()=>{if(i)openItem=i-1;post({do:'up',i})}}),
+        el('button',{textContent:'↓',onclick:()=>{if(i<s.items.length-1)openItem=i+1;post({do:'down',i})}}),
+        el('button',{textContent:'✕',onclick:()=>{openItem=-1;post({do:'delete',i})}})));
+    return [card];}));
   if(s.items.length>listShow)$('items').append(el('button',{className:'on',style:'width:100%;margin:10px 0',
     textContent:'Afficher la suite ('+(s.items.length-listShow)+' restants)',
     onclick:()=>{listShow+=30;window.lastList=null;show(S,true);}}));}
@@ -9100,17 +13885,24 @@ function show(s,force){
         onclick:()=>post({do:'show_load',i})}),
       act('✕',()=>({do:'show_delete',i}))))));
   if(!s.shows.length)$('shows').textContent='Aucune liste enregistrée.';
-  $('favs').replaceChildren(...s.favorites.map((f,i)=>el('div',
-    {className:'card'},
-    el('div',{textContent:(f.star?'★ ':'⭐ ')+f.name}),
-    el('div',{className:'row'},
-      el('button',{className:'grow on',textContent:'Jouer',
-        onclick:()=>post({do:'fav_load',i})}),
-      act(f.star?'★ Favori':'☆ Favori',()=>({do:'fav_star',i})),
-      act('+ Liste',()=>({do:'fav_add',i,duration:$('duration').value})),
-      act('✕',()=>({do:'fav_delete',i}))))));
+  const vkey=JSON.stringify([s.favorites.map(f=>[f.name,f.star]),openFav,renaming]);
+  if(vkey!==window.lastFavs){window.lastFavs=vkey;
+  $('favs').replaceChildren(...s.favorites.map((f,i)=>{
+    const on=openFav===i,redo=()=>show(S,true);
+    const card=el('div',{className:'card line'},el('div',{className:'row',style:'margin:0'},
+      el('div',{className:'grow',textContent:(f.star?'★ ':'⭐ ')+f.name,style:'min-width:0'}),
+      el('button',{className:'on',textContent:'Jouer',onclick:()=>post({do:'fav_load',i})}),
+      el('button',{textContent:'⋯',className:'more',ariaLabel:tr('Plus de choix'),ariaExpanded:String(on),onclick:()=>{openFav=on?-1:i;renaming='';redo();}})));
+    if(on)card.append(
+      renaming==='fav'?nameField(f.name,v=>post({do:'fav_rename',i,name:v})):'',
+      el('div',{className:'row',style:'flex-wrap:wrap'},
+        el('button',{className:'grow',textContent:'✏️ Renommer',onclick:()=>{renaming=renaming?'':'fav';redo();}}),
+        el('button',{className:'grow',textContent:f.star?'★ Favori':'☆ Favori',onclick:()=>post({do:'fav_star',i})}),
+        el('button',{className:'grow',textContent:'+ Liste',onclick:()=>post({do:'fav_add',i,duration:$('duration').value})}),
+        el('button',{textContent:'✕',onclick:()=>{openFav=-1;post({do:'fav_delete',i})}})));
+    return card;}));
   if(!s.favorites.length)$('favs').textContent=
-    'Rien pour le moment. Dans Effets, touche « Enregistrer ».';
+    "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.";}
   $('lights').replaceChildren(...s.lights.map(l=>{
     const use=el('input',{type:'checkbox',checked:l.used});
     use.onchange=()=>post({do:'light',ip:l.ip,on:use.checked});
@@ -9124,13 +13916,16 @@ for(const b of document.querySelectorAll('nav button'))b.onclick=()=>{
     o.className=o===b?'on':'';$('tab-'+o.dataset.tab).hidden=o!==b;}
   window.scrollTo(0,0);
 };
+function fxSeg(set){$('fxpick').hidden=set;$('fxset').hidden=!set;$('segset').className=set?'on':'';$('segpick').className=set?'':'on';
+  window.scrollTo(0,0);}
+$('segpick').onclick=()=>fxSeg(false);$('segset').onclick=()=>fxSeg(true);
+new ResizeObserver(()=>document.documentElement.style.setProperty('--head',document.querySelector('header').offsetHeight+'px')).observe(document.querySelector('header'));
 for(const k of ['scan','live','layer_del','play','stop_list'])
   $(k).onclick=()=>post({do:k});
 $('prev').onclick=()=>post({do:'list_prev'});
 $('next').onclick=()=>post({do:'list_next'});
 $('vprev').onclick=()=>post({do:'list_prev'});
 $('vnext').onclick=()=>post({do:'list_next'});
-$('save_now').onclick=()=>post({do:'fav_save',name:''});
 $('shuffle').onclick=()=>post({do:'list_shuffle'});
 $('rtrans').onclick=()=>post({do:'list_transitions'});
 $('setdur').onclick=()=>post({do:'list_duration',duration:$('alldur').value||30});
@@ -9147,26 +13942,75 @@ $('fluid').onclick=async()=>{
   const out=$('fluidres');out.hidden=false;
   if(!S.live){out.textContent=tr('Allume d\'abord le sapin, puis relance le test.');return;}
   $('fluid').disabled=true;
-  const base=S.perf.neterr;let worst=0,fpsMin=999,calc=0,n=0;
+  const base=S.perf.neterr;let worst=0,fpsMin=999,calc=0,n=0,uneven=0,part=0;
   post({do:'ping'});
   for(let i=1;i<=10;i++){
     out.textContent=tr('Mesure en cours :')+' '+i+' / 10 s';
     await new Promise(r=>setTimeout(r,1000));
-    const p=S.perf;worst=Math.max(worst,p.worst);
+    const p=S.perf;worst=Math.max(worst,p.worst);uneven=Math.max(uneven,p.uneven||0);part=Math.max(part,p.part||0);
     if(p.fps)fpsMin=Math.min(fpsMin,p.fps);calc=Math.max(calc,p.calc);n++;}
   const ping=(S.pingms||[]).slice();
   const target=S.fps,errs=S.perf.neterr-base;
-  const slow=worst>150||fpsMin<target*.85||calc>1000/target*.8;
+  const slow=worst>Math.max(80,2500/target)||uneven>10||fpsMin<target*.85||calc>1000/target*.8;
   const net=errs>0||ping.some(v=>v<0||v>150);
   let v;
   if(slow&&net)v=tr('Le téléphone et le réseau montrent tous les deux des à-coups.');
   else if(slow)v=tr('Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.');
   else if(net)v=tr('Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.');
   else v=tr('Tout va bien : l\'envoi est régulier.');
-  out.textContent=v+' '+tr('Plus longue pause :')+' '+worst+' ms · '+tr('cadence :')+' '+(fpsMin<999?fpsMin:'?')+' '+tr('images par seconde (objectif')+' '+target+')'+(ping.length?' · '+tr('réponse des guirlandes :')+' '+ping.map(x=>x<0?tr('aucune'):x+' ms').join(', '):'')+' · '+tr('erreurs réseau :')+' '+errs+'. '+tr('Mesure approximative.');
+  out.textContent=v+' '+tr('Plus longue pause :')+' '+worst+' ms · '+tr('images irrégulières :')+' '+uneven+' % · '+tr(S.perf.native?'envoi rapide : actif':'envoi rapide : inactif')+(S.perf.native?' · '+tr('morceau le plus en retard :')+' '+part+' ms':'')+' · '+tr('cadence :')+' '+(fpsMin<999?fpsMin:'?')+' '+tr('images par seconde (objectif')+' '+target+')'+(ping.length?' · '+tr('réponse des guirlandes :')+' '+ping.map(x=>x<0?tr('aucune'):x+' ms').join(', '):'')+' · '+tr('erreurs réseau :')+' '+errs+'. '+tr('Mesure approximative.');
   $('fluid').disabled=false;};
-$('fps').oninput=e=>{$('fpsval').textContent=e.target.value;};
-$('fps').onchange=e=>post({do:'fps',value:e.target.value});
+$('vivid').oninput=()=>$('vividv').textContent=$('vivid').value+' %';
+$('vivid').onchange=()=>post({do:'vivid',value:$('vivid').value});
+$('filmsec').oninput=()=>{$('filmsecv').textContent=$('filmsec').value+' s'};
+$('filmtest').onclick=()=>post({do:'film_test',seconds:+$('filmsec').value});
+$('filmlook').onclick=()=>post({do:'film_look'});
+/* le jeu : ouvert depuis Réglages, ou en faisant la cour au sapin */
+function openGame(){
+  const d=new Date(),eve=S&&S.nyear&&d.getMonth()===11&&d.getDate()===31;
+  const used=!S||S.lit||S.remote.on||S.sched.on||S.film.busy||eve||AndroidRemote.isOn();
+  AndroidRemote.game(!used,lang);}
+if(window.AndroidRemote&&AndroidRemote.game){
+  $('gamecard').hidden=false;$('gameopen').onclick=openGame;
+  const LINES=['C\'est toi ou c\'est mes LED qui chauffent ?','Je perds mes aiguilles pour toi.','Toutes mes lumières, et je ne brille que pour toi.','Reste, je suis libre jusqu\'à l\'Épiphanie.','Bon, on joue ?'];
+  let n=0,bye=0;
+  $('view').onclick=()=>{
+    const f=$('flirt');clearTimeout(bye);f.textContent=LINES[n];f.hidden=false;n++;
+    fetch('/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({do:'game',ev:[{k:'wink'}]})}).catch(()=>{});
+    const go=n===LINES.length;if(go)n=0;
+    bye=setTimeout(()=>{f.hidden=true;n=0;if(go)openGame();},go?900:3500);};}
+if(window.AndroidRemote&&AndroidRemote.quit){$('quitcard').hidden=false;
+  twice($('quit'),'Appuie encore pour tout fermer',()=>AndroidRemote.quit());}
+for(const b of ['filmwipe','stagewipe'])twice($(b),'Efface aussi les effets Twinkly : appuie encore',()=>post({do:'film_wipe'}));
+$('filmlive').onclick=()=>post({do:'power',on:true});
+$('stageadd').onclick=()=>{openStage=S.film.stage.length;const v=$('stagefav').value;post(v===''?{do:'film_add'}:{do:'film_add',i:+v})};
+for(const [id,key] of [['fcfilms','films'],['fcmem','memory']]){
+  $(id).oninput=()=>{capHold=true;capText(S.film)};
+  $(id).onchange=()=>{capHold=false;post({do:'film_cap',key,value:+$(id).value})};}
+twice($('fmgo'),'Efface toute la mémoire : appuie encore',()=>post({do:'film_measure'}));
+twice($('fmforget'),'Oublier : appuie encore',()=>post({do:'film_forget'}));
+for(const k of ['ftimer','fton','ftoff'])$(k).onchange=()=>{
+  if($('fton').value&&$('ftoff').value&&(k==='ftimer'||$('ftimer').checked))post({do:'film_timer',on:$('ftimer').checked,start:$('fton').value,end:$('ftoff').value});};
+$('srmany').onchange=()=>$('srnumbox').hidden=$('srmany').value==='max';
+$('status').onclick=()=>{if($('status').className!=='go')return;document.querySelector('[data-tab=lights]').click();
+  $('fold_conn').classList.remove('shut');$('scan').scrollIntoView({block:'center'});};
+$('stagekeep').onclick=()=>{post({do:'film_keepas',name:$('stagename').value.trim()});$('stagename').value='';};
+$('stageall').onclick=()=>post({do:'film_all',loop:+$('allloop').value||12,play:+$('allplay').value||60,trans:$('alltrans').value});
+let srAsk=0;
+$('srgo').onclick=()=>{const b=$('srgo'),back=()=>{srAsk=0;b.textContent='Créer le spectacle'};
+  if(S.film.stage.length&&!srAsk){b.textContent='Remplace la liste actuelle : appuie encore';srAsk=setTimeout(back,4000);return;}
+  clearTimeout(srAsk);back();openStage=-1;
+  post({do:'film_random',loop:+$('srloop').value||12,minutes:+$('srmin').value||30,trans:$('srtrans').value,number:$('srmany').value==='n'?+$('srnum').value||10:0});};
+document.querySelector('[data-tab=film]').addEventListener('click',()=>{if(S&&!S.film.total&&!S.film.busy)post({do:'film_peek'})});
+$('stagesave').onclick=()=>post({do:'film_save'});
+$('stageplay').onclick=()=>post({do:S.film.recorded?'film_stop':'film_play'});
+$('stutter').onclick=()=>{post({do:'stutter'});const b=$('stutter');b.textContent='Noté';setTimeout(()=>{b.textContent='Ça vient de saccader'},900)};
+$('hitsclear').onclick=()=>post({do:'hits_clear'});
+for(const c of ['check','memory','file'])$('cut_'+c).onchange=()=>post({do:'cut',name:c,on:$('cut_'+c).checked});
+$('preload').oninput=()=>{preHold=true;preText(PRE[+$('preload').value],S.fps)};
+$('preload').onchange=()=>{preHold=false;post({do:'preload',value:PRE[+$('preload').value]})};
+$('sendmode').onchange=()=>post({do:'sendmode',value:$('sendmode').value});
+$('soft').onchange=()=>post({do:'soft',on:$('soft').checked});
 $('add').onclick=()=>post({do:'add',duration:$('duration').value});
 $('pall').onclick=()=>{Object.keys(S.effects).filter(n=>S.effects[n].family!=='Musique').forEach(n=>sel.add(n));themes();};
 $('pnone').onclick=()=>{sel.clear();favpick.clear();themes();};
@@ -9350,7 +14194,7 @@ $('addslot').onclick=()=>sendSched(x=>{
 $('rsave').onclick=async()=>{
   await post({do:'fav_save',name:''});
   $('rsave').textContent='✓ Enregistré dans Mes effets';
-  setTimeout(()=>$('rsave').textContent="⭐ Enregistrer l'effet affiché",1500);
+  setTimeout(()=>$('rsave').textContent="💾 Enregistrer l'effet affiché",1500);
 };
 function saveList(id,name){
   const label=$(id).textContent;
@@ -9361,12 +14205,11 @@ function saveList(id,name){
     setTimeout(()=>$(id).textContent=label,1500);
   };
 }
-saveList('ssave',()=>'');
 saveList('show_save',()=>$('showname').value);
 $('fav_save').onclick=async()=>{
   await post({do:'fav_save',name:$('favname').value});
-  $('favname').value='';$('fav_save').textContent='✓ Enregistré';
-  setTimeout(()=>$('fav_save').textContent='⭐ Enregistrer',1500);
+  keptSet=Date.now();$('favname').value='';$('fav_save').textContent='✓ Enregistré dans Mes effets';
+  setTimeout(()=>$('fav_save').textContent=keepText(),1550);
 };
 $('loop').onchange=e=>post({do:'loop',value:e.target.checked});
 let viewOpen=true;
@@ -9379,6 +14222,19 @@ $('viewtoggle').onclick=()=>{viewOpen=!viewOpen;
   try{localStorage.setItem('sapin_view',viewOpen?'1':'0');}catch(e){}
   viewApply();viewKick();};
 viewApply();
+const tips=new Map();       /* explications longues, ouvertes par un « ? » */
+for(const t of document.querySelectorAll('.tip')){
+  const o=t.dataset.on?$(t.dataset.on):t.previousElementSibling;
+  const host=o.tagName==='B'&&o.parentNode.tagName==='LABEL'?o.parentNode:o.closest('.row')||o;
+  t.hidden=true;
+  if(tips.has(host)){tips.get(host).push(t);continue;}
+  const all=[t];tips.set(host,all);
+  const b=el('button',{type:'button',className:'tipbtn',textContent:'?',ariaLabel:'?',ariaExpanded:'false'});
+  b.onclick=e=>{e.preventDefault();e.stopPropagation();const shut=!all[0].hidden;for(const x of all)x.hidden=shut;
+    b.classList.toggle('on',!shut);b.ariaExpanded=String(!shut);
+    if(!shut){let at=host;for(const x of all){at.after(x);at=x;}}};
+  if(host.tagName==='LABEL')host.insertBefore(b,host.querySelector('b'));else host.append(b);
+}
 for(const h of document.querySelectorAll('.foldh')){
   const box=h.parentNode,key='sapin_fold_'+h.dataset.k;
   try{const v=localStorage.getItem(key);if(v==='0')box.classList.add('shut');else if(v==='1')box.classList.remove('shut');}catch(e){}
@@ -9388,32 +14244,132 @@ for(const h of document.querySelectorAll('.foldh')){
 let drawOn=false;
 function viewKick(){if(viewOpen&&!document.hidden&&!drawOn){drawOn=true;draw();}}
 document.addEventListener('visibilitychange',viewKick);
+let spots=[],spotId='',spotOrder=[];
 async function draw(){
+  const t0=performance.now();
   if(document.hidden||!viewOpen){drawOn=false;return;}   /* replié : plus aucune demande ni minuteur */
   try{
-    const f=await(await fetch('/frame')).json();
+    const f=await(await fetch('/view?k='+spotId)).json();
+    if(f.p){spots=f.p;spotId=f.k;
+      spotOrder=spots.map((_,i)=>i).sort((a,b)=>spots[a][2]-spots[b][2]);}
+    const col=atob(f.c);
     const v=$('view'),w=v.clientWidth,h=v.clientHeight,d=devicePixelRatio||1;
     if(v.width!==Math.round(w*d)){v.width=Math.round(w*d);
       v.height=Math.round(h*d);}
     const c=v.getContext('2d');c.setTransform(d,0,0,d,0,0);
     c.clearRect(0,0,w,h);
-    f.sort((a,b)=>a[2]-b[2]);
     const wide=Math.min(w*.9,h*.85);
-    for(const [x,y,z,col] of f){
-      c.fillStyle=col;c.beginPath();
+    for(const i of spotOrder){
+      const [x,y,z]=spots[i],q=i*3;if(q+2>=col.length)continue;
+      c.fillStyle='rgb('+col.charCodeAt(q)+','+col.charCodeAt(q+1)+','+col.charCodeAt(q+2)+')';c.beginPath();
       c.arc(w/2+(x-.5)*wide,h*.95-y*h*.9,1.8+z*1.2,0,7);c.fill();}
   }catch(e){}
-  setTimeout(draw,150);
+  setTimeout(draw,Math.max(10,80-(performance.now()-t0)));   /* environ 12 images par seconde */
 }
 async function refresh(){
-  try{show(await(await fetch('/state')).json());}
+  try{const l=await(await fetch('/state'+(S&&S.rev?'?rev='+S.rev:''))).json();
+    show(l.effects?l:Object.assign({},S,l));}
   catch(e){$('status').textContent="Le moteur est arrêté. Ferme et rouvre l'appli.";}
   setTimeout(refresh,1500);
 }
 if(!REMOTE)post({do:'tz',offset:new Date().getTimezoneOffset()});
 viewKick();refresh();
 // ---------------------------------------------------------------- Langues
-const TR={"es": {"Bandes de couleurs": "Bandas de colores", "Spirale": "Espiral", "Phare tournant": "Faro giratorio", "Anneaux du centre": "Anillos del centro", "Vague qui remplit": "Ola que llena", "Grosse vague": "Gran ola", "Dégradé qui défile": "Degradado en movimiento", "Respiration": "Respiración", "Rideau de scène": "Telón de escenario", "Guirlandes empilées": "Guirnaldas apiladas", "Plasma": "Plasma", "Scintillements": "Destellos", "Cascade scintillante": "Cascada brillante", "Neige": "Nieve", "Congère de neige": "Ventisca", "Illumination du sapin": "Iluminación del árbol", "Bougies": "Velas", "Feu": "Fuego", "Feux d'artifice": "Fuegos artificiales", "Compte à rebours": "Cuenta atrás", "Poussière de fée": "Polvo de hadas", "Lucioles": "Luciérnagas", "Tornade enchantée": "Tornado encantado", "Double hélice": "Doble hélice", "Comètes magiques": "Cometas mágicos", "Papillon": "Mariposa", "Vitrail": "Vidriera", "Lampe à lave": "Lámpara de lava", "Onde de choc": "Onda de choque", "Aurore boréale": "Aurora boreal", "Galaxie": "Galaxia", "Kaléidoscope": "Caleidoscopio", "Éclairs": "Relámpagos", "Pluie de météores": "Lluvia de meteoros", "Bulle voyageuse": "Burbuja viajera", "Bulles qui éclatent": "Burbujas que estallan", "Cœurs qui montent": "Corazones que suben", "Cœur battant": "Corazón latiendo", "Citrouilles": "Calabazas", "Chauves-souris": "Murciélagos", "Fantômes": "Fantasmas", "Feuilles d'automne": "Hojas de otoño", "Confettis": "Confeti", "Ballons": "Globos", "Gâteau d'anniversaire": "Tarta de cumpleaños", "Fusées de fête": "Cohetes de fiesta", "Boule disco": "Bola de discoteca", "Égaliseur": "Ecualizador", "Ola du stade": "Ola de estadio", "Océan": "Océano", "Fleurs qui éclosent": "Flores que brotan", "Sucre d'orge": "Bastón de caramelo", "Cadeaux": "Regalos", "Lames tournantes": "Aspas giratorias", "Gyroscope fou": "Giroscopio loco", "Damier 3D": "Tablero 3D", "Culbuto": "Tentetieso", "Balles rebondissantes": "Pelotas rebotando", "Tremblement de terre": "Terremoto", "Machine à laver": "Lavadora", "Big bang": "Big bang", "Trou noir": "Agujero negro", "Glitch": "Glitch", "Ascenseurs fous": "Ascensores locos", "Gelée tremblotante": "Gelatina temblorosa", "Laser éventail": "Láser abanico", "Laser balayage": "Láser barrido", "Lasers croisés": "Láseres cruzados", "Laser show": "Show láser", "Pluie de lasers": "Lluvia de láseres", "Projecteurs": "Focos", "Basses": "Graves", "Bandes en sens inverse": "Bandas en sentido contrario", "Spirales contraires": "Espirales opuestas", "Petits serpents": "Serpientes pequeñas", "Pluie numérique": "Lluvia digital", "Ping-pong de lumière": "Ping-pong de luz", "Boule à facettes": "Bola de espejos", "Stroboscope": "Estroboscopio", "Tunnel de lumière": "Túnel de luz", "Spectre musical": "Espectro musical", "Pulsations": "Pulsaciones", "Flash au rythme": "Flash al ritmo", "Niveau de volume": "Nivel de volumen", "Formes": "Formas", "Noël": "Navidad", "Magie": "Magia", "Fêtes & saisons": "Fiestas y estaciones", "Déjantés 3D": "Locuras 3D", "Boîte de nuit": "Discoteca", "Musique": "Música", "Bas vers haut": "De abajo a arriba", "Haut vers bas": "De arriba a abajo", "Gauche vers droite": "De izquierda a derecha", "Droite vers gauche": "De derecha a izquierda", "Arrière vers avant": "De atrás hacia delante", "Avant vers arrière": "De delante hacia atrás", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Del centro hacia fuera", "Autour du sapin": "Alrededor del árbol", "Fondu": "Fundido", "Balayage vers le haut": "Barrido hacia arriba", "Balayage vers le bas": "Barrido hacia abajo", "Balayage gauche-droite": "Barrido izquierda-derecha", "Balayage arrière-avant": "Barrido atrás-delante", "Spirale magique": "Espiral mágica", "Depuis le centre": "Desde el centro", "Étincelles magiques": "Chispas mágicas", "Passage par le noir": "Paso por negro", "Éclair blanc": "Destello blanco", "Pixels aléatoires": "Píxeles aleatorios", "Aucune": "Ninguna", "En bas": "Abajo", "Au centre": "En el centro", "En haut": "Arriba", "À gauche": "A la izquierda", "À droite": "A la derecha", "En bas et en haut": "Abajo y arriba", "Les deux coins du bas": "Las dos esquinas de abajo", "Ajouter la lumière": "Sumar la luz", "Poser par-dessus": "Poner encima", "Luminosité au rythme": "Brillo al ritmo", "Vitesse selon le volume": "Velocidad según el volumen", "Luminosité et vitesse": "Brillo y velocidad", "Anneaux à chaque temps fort": "Anillos en cada tiempo fuerte", "Calme la torsion": "Calma la torsión", "Densité des boules": "Densidad de las bolas", "Douceur du bord": "Suavidad del borde", "Durée de chaque éclair": "Duración de cada relámpago", "Envergure": "Envergadura", "Faisceaux par source": "Haces por fuente", "Fondu entre les bandes": "Fundido entre bandas", "Force des secousses": "Fuerza de las sacudidas", "Hauteur de la lumière": "Altura de la luz", "Hauteur des colonnes": "Altura de las columnas", "Hauteur des flammes": "Altura de las llamas", "Hauteur du rideau": "Altura de la cortina", "Hauteur maximale": "Altura máxima", "Largeur de la ola": "Anchura de la ola", "Largeur de la vague": "Anchura de la ola", "Largeur des anneaux (100 = collés)": "Anchura de los anillos (100 = pegados)", "Largeur des bandes (100 = collées)": "Anchura de las bandas (100 = pegadas)", "Largeur des bras": "Anchura de los brazos", "Largeur des couleurs": "Anchura de los colores", "Largeur des faisceaux": "Anchura de los haces", "Largeur des faisceaux (100 = collés)": "Anchura de los haces (100 = pegados)", "Largeur des flammes": "Anchura de las llamas", "Largeur des pixels": "Anchura de los píxeles", "Largeurs qui changent au hasard": "Anchuras que cambian al azar", "Longueur de la cascade": "Longitud de la cascada", "Longueur de la traîne": "Longitud de la estela", "Longueur de la traînée": "Longitud de la estela", "Longueur des serpents": "Longitud de las serpientes", "Longueur des traits": "Longitud de los trazos", "Longueur des traînées": "Longitud de las estelas", "Nombre d'anneaux": "Número de anillos", "Nombre d'explosions": "Número de explosiones", "Nombre d'étages": "Número de pisos", "Nombre de balles": "Número de pelotas", "Nombre de ballons": "Número de globos", "Nombre de bandes": "Número de bandas", "Nombre de bougies": "Número de velas", "Nombre de branches": "Número de ramas", "Nombre de bras": "Número de brazos", "Nombre de bulles": "Número de burbujas", "Nombre de cadeaux": "Número de regalos", "Nombre de cercles": "Número de círculos", "Nombre de chauves-souris": "Número de murciélagos", "Nombre de citrouilles": "Número de calabazas", "Nombre de colonnes": "Número de columnas", "Nombre de comètes": "Número de cometas", "Nombre de couleurs en rond": "Número de colores en círculo", "Nombre de couloirs": "Número de carriles", "Nombre de cœurs": "Número de corazones", "Nombre de disques": "Número de discos", "Nombre de faisceaux": "Número de haces", "Nombre de fantômes": "Número de fantasmas", "Nombre de feuilles": "Número de hojas", "Nombre de fleurs": "Número de flores", "Nombre de flocons": "Número de copos", "Nombre de fusées": "Número de cohetes", "Nombre de fées": "Número de hadas", "Nombre de lames": "Número de cuchillas", "Nombre de lucioles": "Número de luciérnagas", "Nombre de morceaux": "Número de trozos", "Nombre de météores": "Número de meteoros", "Nombre de projecteurs": "Número de focos", "Nombre de quartiers": "Número de gajos", "Nombre de serpents": "Número de serpientes", "Nombre de torsades": "Número de torsiones", "Nombre de tours": "Número de vueltas", "Nombre de tranches": "Número de rebanadas", "Part de facettes allumées": "Proporción de facetas encendidas", "Profondeur (100 = jusqu'au noir)": "Profundidad (100 = hasta el negro)", "Quantité d'éclats": "Cantidad de chispas", "Quantité d'étoiles": "Cantidad de estrellas", "Quantité de confettis": "Cantidad de confeti", "Quantité de traits": "Cantidad de trazos", "Rythme des éclairs": "Ritmo de los relámpagos", "Scintillement des boules": "Destello de las bolas", "Taille de la bulle": "Tamaño de la burbuja", "Taille de la galaxie": "Tamaño de la galaxia", "Taille des ailes": "Tamaño de las alas", "Taille des balles": "Tamaño de las pelotas", "Taille des ballons": "Tamaño de los globos", "Taille des boules": "Tamaño de las bolas", "Taille des bulles": "Tamaño de las burbujas", "Taille des cadeaux": "Tamaño de los regalos", "Taille des cases": "Tamaño de las casillas", "Taille des chiffres": "Tamaño de los dígitos", "Taille des citrouilles": "Tamaño de las calabazas", "Taille des confettis": "Tamaño del confeti", "Taille des couches": "Tamaño de las capas", "Taille des cœurs": "Tamaño de los corazones", "Taille des explosions": "Tamaño de las explosiones", "Taille des facettes": "Tamaño de las facetas", "Taille des fantômes": "Tamaño de los fantasmas", "Taille des feuilles": "Tamaño de las hojas", "Taille des flammes": "Tamaño de las llamas", "Taille des fleurs": "Tamaño de las flores", "Taille des flocons": "Tamaño de los copos", "Taille des gerbes": "Tamaño de los estallidos", "Taille des lucioles": "Tamaño de las luciérnagas", "Taille des motifs": "Tamaño de los motivos", "Taille des météores": "Tamaño de los meteoros", "Taille des points": "Tamaño de los puntos", "Taille des ronds": "Tamaño de los círculos", "Taille des taches": "Tamaño de las manchas", "Taille des vagues": "Tamaño de las olas", "Taille des zones qui flashent": "Tamaño de las zonas que destellan", "Taille des étoiles": "Tamaño de las estrellas", "Taille du cœur": "Tamaño del corazón", "Taille du gâteau": "Tamaño de la tarta", "Torsion": "Torsión", "Écart des spirales": "Separación de las espirales", "Écart entre les bandes": "Separación entre bandas", "Écart entre les tours": "Separación entre vueltas", "Épaisseur de l'onde": "Grosor de la onda", "Épaisseur de l'éclair": "Grosor del rayo", "Épaisseur des anneaux": "Grosor de los anillos", "Épaisseur des brins": "Grosor de los hilos", "Épaisseur des cercles": "Grosor de los círculos", "Épaisseur des disques": "Grosor de los discos", "Épaisseur des joints noirs": "Grosor de las juntas negras", "Épaisseur des lames": "Grosor de las cuchillas", "Épaisseur des ondes": "Grosor de las ondas", "Allumer sur le sapin": "Encender en el árbol", "● Allumé sur le sapin (toucher pour arrêter)": "● Encendido en el árbol (toca para parar)", "Calques (effets superposés)": "Capas (efectos superpuestos)", "Mélange": "Mezcla", "Retirer": "Quitar", "Effet": "Efecto", "Couleurs": "Colores", "Autre": "Otro", "Supprimer": "Eliminar", "Supprimer cette couleur": "Eliminar este color", "Couleur sur mesure": "Color personalizado", "Plus ou moins de blanc": "Más o menos blanco", "Tout en arc-en-ciel": "Todo en arcoíris", "Réglages": "Ajustes", "🎲 Aléatoire pour cet effet": "🎲 Aleatorio para este efecto", "Point de départ": "Punto de partida", "Orientation": "Orientación", "Fond (derrière l'effet)": "Fondo (detrás del efecto)", "Couleur des scintillements": "Color de los destellos", "Garder cet effet": "Conservar este efecto", "⭐ Enregistrer": "⭐ Guardar", "Effets où le hasard pioche": "Efectos entre los que elige el azar", "Tous": "Todos", "Aucun": "Ninguno", "Choisir effet par effet": "Elegir efecto por efecto", "Style": "Estilo", "Calques par effet": "Capas por efecto", "🎲 Un effet au hasard": "🎲 Un efecto al azar", "⭐ Enregistrer l'effet affiché": "⭐ Guardar el efecto mostrado", "Créer un spectacle au hasard": "Crear un espectáculo al azar", "Nombre d'effets": "Número de efectos", "Durées automatiques": "Duraciones automáticas", "Secondes par effet": "Segundos por efecto", "Créer et lancer": "Crear y reproducir", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Sustituye la lista de reproducción actual. La duración de cada efecto varía en torno al valor elegido.", "💾 Enregistrer ce spectacle": "💾 Guardar este espectáculo", "Mode DJ automatique": "Modo DJ automático", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temas entre los que elige el DJ (ninguno = todos los efectos):", "Le sapin écoute la musique": "El árbol escucha la música", "🎤 Écouter la musique": "🎤 Escuchar la música", "■ Arrêter l’écoute": "■ Dejar de escuchar", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "El teléfono escucha con su micrófono: ponlo cerca del altavoz. Mantén esta página abierta y la pantalla encendida. Los efectos de la familia «Música» siguen el ritmo; sin micrófono reproducen un ritmo de ejemplo.", "Sensibilité": "Sensibilidad", "Tous les effets": "Todos los efectos", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Todos los efectos»: la luz y/o la velocidad de cualquier efecto sigue la música.", "Mes effets enregistrés": "Mis efectos guardados", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoritos: efectos generales · 🎵 Favoritos de música: efectos reservados a ambientes musicales. Ambas selecciones están disponibles en Azar y en el modo DJ.", "⏮ Précédent": "⏮ Anterior", "▶ Lancer": "▶ Iniciar", "Suivant ⏭": "Siguiente ⏭", "En boucle": "En bucle", "Stop": "Parar", "💾 Enregistrer l'effet en cours": "💾 Guardar el efecto actual", "Durée (secondes)": "Duración (segundos)", "Ajouter l'effet en cours": "Añadir el efecto actual", "Même durée pour tous": "Misma duración para todos", "Appliquer": "Aplicar", "🔀 Mélanger la liste": "🔀 Mezclar la lista", "🎲 Transitions au hasard": "🎲 Transiciones al azar", "💾 Enregistrer la liste": "💾 Guardar la lista", "Mes listes enregistrées": "Mis listas guardadas", "Les effets de la liste": "Los efectos de la lista", "Chercher mes guirlandes": "Buscar mis guirnaldas", "Ajouter": "Añadir", "Luminosité": "Brillo", "Inverser haut et bas": "Invertir arriba y abajo", "Inverser avant et arrière": "Invertir delante y detrás", "Diagnostic": "Diagnóstico", "Effets": "Efectos", "Hasard": "Azar", "Mes effets": "Mis efectos", "Liste": "Lista", "Guirlandes": "Guirnaldas", "Nom de la liste": "Nombre de la lista", "ou adresse IP": "o dirección IP", "+ Calque": "+ Capa", "+ Liste": "+ Lista", "Accélérations sur les basses": "Aceleraciones en los graves", "Ambiance : calme ← → dynamique": "Ambiente: calmado ← → dinámico", "Aucun effet dans cette sélection.": "Ningún efecto en esta selección.", "Aucune liste enregistrée.": "Ninguna lista guardada.", "Changements de couleurs sur les drops": "Cambios de color en los drops", "Choisis au moins un effet.": "Elige al menos un efecto.", "Favoris musique": "Favoritos de música", "Mes favoris": "Mis favoritos", "Flashs généraux sur les basses": "Destellos generales en los graves", "Luminosité du fond (0 = éteint)": "Brillo del fondo (0 = apagado)", "Luminosité sur les temps forts": "Brillo en los tiempos fuertes", "Marche arrière sur les gros drops": "Marcha atrás en los grandes drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movimiento al tempo (golpes en cada tiempo)", "Probabilité de scintillement": "Probabilidad de destello", "Ralentis sur les gros drops": "Cámara lenta en los grandes drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nada por ahora. En Efectos, toca «Guardar».", "Scintillements ajoutés": "Destellos añadidos", "Scintillements dans … des effets": "Destellos en … de los efectos", "Transition quand la liste reboucle": "Transición cuando la lista vuelve a empezar", "Transitions : douces ← → vives": "Transiciones: suaves ← → vivas", "Vitesse des effets": "Velocidad de los efectos", "DJ arrêté.": "DJ detenido.", "en attente de musique (ambiance douce)": "esperando música (ambiente suave)", "■ Arrêter le mode DJ": "■ Detener el modo DJ", "🤖 Lancer le mode DJ": "🤖 Iniciar el modo DJ", "★ Favori": "★ Favorito", "☆ Favori": "☆ Favorito", "★ Favoris": "★ Favoritos", "🎵 Ajouter aux favoris musique": "🎵 Añadir a favoritos de música", "🎵 Retirer des favoris musique": "🎵 Quitar de favoritos de música", "⭐ Mes favoris": "⭐ Mis favoritos", "🎵 Favoris musique": "🎵 Favoritos de música", "✓ Enregistré dans Mes effets": "✓ Guardado en Mis efectos", "Programme arrêté sur le téléphone.": "El programa se detuvo en el teléfono.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "El motor está detenido. Cierra y vuelve a abrir la app.", "intense": "intensa", "calme": "tranquila", "Calme": "Calmado", "Dynamique": "Dinámico", "Spectacle au hasard": "Espectáculo al azar", "Ma liste": "Mi lista", "Ma spirale": "Mi espiral", "Aide": "Ayuda", "Langue": "Idioma", "Fermer": "Cerrar", "Que fait cet effet ?": "¿Qué hace este efecto?", "Appuie sur Chercher mes guirlandes.": "Pulsa Buscar mis guirnaldas.", "Aucune guirlande connectée.": "Ninguna guirnalda conectada.", "Recherche en cours (jusqu'à 20 secondes)...": "Buscando (hasta 20 segundos)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "No se encontró ninguna guirnalda. Comprueba el Wi-Fi.", "Connecte d'abord une guirlande.": "Conecta primero una guirnalda.", "Arc-en-ciel": "Arcoíris", "Vitesse": "Velocidad", "maximum": "máximo", "Fréquence des changements d'effet": "Frecuencia de cambio de efecto", "En cours": "En reproducción", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Consejo: para que la pantalla siga encendida con la música, activa «Mantener activo» en las opciones de desarrollador de Android (la pantalla sigue encendida mientras el teléfono carga), o usa una app de Play Store que mantenga la pantalla encendida. Más detalles en la ayuda ❓.", "Plages horaires": "Horarios", "Activer les plages horaires": "Activar los horarios", "Luminosité de nuit": "Brillo nocturno", "Jour": "Día", "Nuit": "Noche", "Éteint": "Apagado", "+ Ajouter une plage": "+ Añadir un horario", "à": "a", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Día: brillo normal. Noche: brillo reducido. Apagado: el árbol se queda a oscuras. Fuera de cualquier horario se aplica el modo día. Los horarios encienden y apagan el árbol solos.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "El micrófono se activa solo con el modo DJ y se detiene con él.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "En los graves: destellos generales y aceleraciones. En los grandes drops: cámara lenta, marcha atrás, cambios de color y de efecto. El destello no depende de los graves: al 0 % no hay nunca; si no, aparecen ráfagas de puntos llamativos al azar. Sin micrófono, el DJ se queda en ambiente suave.", "Neige qui s'accumule": "Nieve que se acumula", "Sablier liquide": "Reloj de arena líquido", "Sablier de sable": "Reloj de arena", "Tetris": "Tetris", "Nombre de filets": "Número de hilos", "Épaisseur du filet": "Grosor del hilo", "Taille du sablier": "Tamaño del reloj de arena", "Épaisseur de la neige": "Grosor de la nieve", "Nombre de gouttes": "Número de gotas", "Largeur des ondulations": "Anchura de las ondas", "Taille des ondulations": "Tamaño de las ondas", "Vague douce": "Ola suave", "Vers le centre": "Hacia el centro", "Persiennes": "Persianas", "Rideau qui s'ouvre": "Cortina que se abre", "Cascade de colonnes": "Cascada de columnas", "Flash coloré": "Destello de color", "Bandes alternées": "Bandas alternas", "Anneau lumineux": "Anillo luminoso", "Durée moyenne d'un effet": "Duración media de un efecto", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Día: brillo normal. Noche: brillo reducido. Fuera de las franjas, el árbol está apagado. Las franjas encienden y apagan el árbol solas.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temas entre los que elige el DJ (ninguno = todos los efectos)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modo DJ: mantén la pantalla del teléfono encendida y la app abierta; si no, ya no se oye la música y las guirnaldas se congelan. Lee la ayuda (botón ❓ Ayuda sobre el árbol) o el README para ver consejos.", "OK, lancer le mode DJ": "OK, iniciar el modo DJ", "Lire l'aide": "Leer la ayuda", "Télécommande": "Mando a distancia", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Permitir el control desde otro dispositivo de la misma Wi-Fi", "Code à 4 chiffres": "Código de 4 cifras", "Enregistrer le code": "Guardar el código", "Adresse à ouvrir :": "Dirección que abrir:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "En el otro dispositivo (iPhone, tableta, ordenador), abre la dirección en el navegador y escribe el código. Este teléfono debe seguir encendido con la app abierta. Activa el mando a distancia solo en una Wi-Fi de confianza.", "Version": "Versión", "Rechercher une mise à jour": "Buscar actualizaciones", "Vérification en cours…": "Comprobando…", "Tu as la dernière version.": "Tienes la última versión.", "Impossible de vérifier (pas de connexion ?).": "No se pudo comprobar (¿sin conexión?).", "Nouvelle version disponible :": "Nueva versión disponible:", "Ouvrir la page de téléchargement": "Abrir la página de descarga", "secondes": "segundos", "Réduire": "Reducir", "Aperçu": "Vista previa", "Douceur des scintillements": "Suavidad de los destellos", "Au hasard": "Al azar", "Balayage": "Barrido", "Vague": "Ola", "Mélangées": "Mezcladas", "L'une après l'autre": "Una tras otra", "Liste de lecture": "Lista de reproducción", "Mode DJ": "Modo DJ", "Sans changement": "Sin cambios", "Cette plage empiète sur une autre plage.": "Esta franja se solapa con otra.", "Le début et la fin sont identiques.": "El inicio y el fin son iguales.", "Durée totale :": "Duración total:", "Code actuel :": "Código actual:", "Code enregistré": "Código guardado", "Effets et listes": "Efectos y listas", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exporta tus efectos y listas a un archivo para guardarlos o compartirlos, e impórtalos en otro teléfono.", "Exporter mes favoris": "Exportar mis favoritos", "Exporter la liste en cours": "Exportar la lista actual", "Exporter mes listes enregistrées": "Exportar mis listas guardadas", "Importer un fichier": "Importar un archivo", "Import terminé.": "Importación terminada.", "Fichier non reconnu.": "Archivo no reconocido.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Diseñada por Claude, una IA, a petición de un humano testarudo que quería un árbol que parpadeara mejor que el de los vecinos.", "Luminosité de l'effet": "Brillo del efecto", "Écoulement": "Flujo", "Filet": "Hilo", "Gouttes": "Gotas", "Épaisseur du filet ou des gouttes": "Grosor del hilo o tamaño de las gotas", "Couleur fixe": "Color fijo", "Fondu entre les couleurs": "Mezcla entre colores", "Respiration (0 = parfaitement fixe)": "Respiración (0 = totalmente fijo)", "Allumer automatiquement au démarrage": "Encender automáticamente al iniciar", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Al abrir la app, el árbol se enciende solo con lo que sonaba antes (lista o modo DJ). Si el horario está activado, él decide.", "Sauvegarde complète": "Copia de seguridad completa", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Un solo archivo con tus efectos, favoritos, listas, horarios, ajustes del DJ y guirnaldas, para cambiar de teléfono o recuperarlo todo tras reinstalar. El código del mando no está incluido.", "Sauvegarder tout": "Guardar todo", "Restaurer une sauvegarde": "Restaurar una copia", "Ça remplace tout : touche encore pour confirmer": "Esto lo reemplaza todo: toca otra vez para confirmar", "Sauvegarde restaurée.": "Copia restaurada.", "Fichier de sauvegarde non reconnu.": "Archivo de copia no reconocido.", "Générateur de GIF": "Generador de GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crea un GIF animado para enviarlo a la app Twinkly.", "Ouvrir le générateur de GIF": "Abrir el generador de GIF", "Lun": "Lun", "Mar": "Mar", "Mer": "Mié", "Jeu": "Jue", "Ven": "Vie", "Sam": "Sáb", "Dim": "Dom", "Dupliquer": "Duplicar", "Du centre vers les côtés": "Del centro hacia los lados", "Des côtés vers le centre": "De los lados hacia el centro", "De haut en bas": "De arriba abajo", "De bas en haut": "De abajo arriba", "De gauche à droite": "De izquierda a derecha", "De droite à gauche": "De derecha a izquierda", "Ambiance rapide": "Ambiente rápido", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Toca un ambiente: el árbol se enciende y la luz gira en bucle durante horas.", "Passer": "Omitir", "Nouvel An": "Año Nuevo", "Halloween": "Halloween", "Fête": "Fiesta", "Aléatoire": "Aleatorio", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "El modo DJ escucha la música con el micrófono del teléfono. Ajusta la sensibilidad:", "Bienvenue dans Sapin Studio": "Bienvenido a Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Busco tus guirnaldas en la red. Este teléfono debe estar conectado a la misma Wi-Fi que las guirnaldas.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Atención: los efectos de luz (relámpagos, estroboscopio, parpadeos rápidos) pueden afectar a personas sensibles a las luces intermitentes o con epilepsia fotosensible.", "J'ai compris, on commence": "Entendido, empecemos", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Los efectos de la familia Música reaccionan al sonido: usan el micrófono del teléfono. Permite el micrófono cuando lo pida y deja la pantalla encendida mientras suena: si la pantalla se apaga, el micrófono se detiene y estos efectos dejan de moverse.", "Journal de l'appli": "Registro de la app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Las paradas inesperadas de la app y las pérdidas de conexión con las guirnaldas, para entender lo que pasó.", "Exporter": "Exportar", "Vider": "Vaciar", "Touche encore pour vider": "Toca otra vez para vaciar", "Aucun événement pour l'instant.": "Ningún evento por ahora.", "Rechercher automatiquement les mises à jour": "Buscar actualizaciones automáticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Al iniciar, como máximo una vez al día, la app lee en GitHub el número de la última versión. No se envía nada tuyo. Es la única conexión a internet de la app.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Al iniciar, como máximo una vez al día, la app lee en GitHub el número de la última versión. No se envía nada tuyo. Puedes desmarcarlo aquí o más tarde en la pestaña Guirnaldas.", "Télécharger": "Descargar", "Eau qui remplit": "Agua que llena", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Los horarios tienen prioridad: la ambiente suena durante una franja y se detiene al terminar.", "Images par seconde envoyées": "Imágenes por segundo enviadas", "Connexion": "Conexión", "Automatismes": "Automatismos", "Sauvegardes": "Copias de seguridad", "Outils et version": "Herramientas y versión", "Scintillements dans": "Destellos en", "des effets": "de los efectos", "Luminosité globale": "Brillo global", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "El brillo nocturno solo se usa con los horarios (modo Noche).", "Tester la fluidité (10 s)": "Probar la fluidez (10 s)", "Largeur des comètes": "Anchura de los cometas", "Largeur de l'ondulation": "Anchura de la onda", "Taille de l'explosion": "Tamaño de la explosión", "Spéciaux": "Especiales", "auto": "auto", "Mesure approximative.": "Medición aproximada.", "Allume d'abord le sapin, puis relance le test.": "Enciende primero el árbol y repite la prueba.", "Mesure en cours :": "Midiendo:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Tanto el teléfono como la red muestran tirones.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "El problema parece venir del teléfono: envía las imágenes de forma irregular.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "El problema parece venir de la red: las guirnaldas responden mal o despacio.", "Tout va bien : l'envoi est régulier.": "Todo bien: el envío es regular.", "Plus longue pause :": "Pausa más larga:", "cadence :": "cadencia:", "images par seconde (objectif": "imágenes por segundo (objetivo", "réponse des guirlandes :": "respuesta de las guirnaldas:", "aucune": "ninguna", "erreurs réseau :": "errores de red:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 por defecto, lo que suelen anunciar las guirnaldas. Más alto rara vez aporta algo y el teléfono trabaja más; más bajo, los movimientos rápidos son menos fluidos. Si el árbol va a tirones, prueba varios valores.", "Compte à rebours automatique le 31 décembre": "Cuenta atrás automática el 31 de diciembre", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "El 31 de diciembre a las 23:59:50, el árbol muestra 10, 9, 8… y termina con los fuegos artificiales a medianoche en punto, aunque estuviera apagado. Después vuelve a lo que hacía. La app debe seguir abierta.", "Effet précédent": "Efecto anterior", "Effet suivant": "Efecto siguiente", "Éteindre dans": "Apagar en", "Lancer": "Iniciar", "Annuler": "Cancelar", "Extinction dans": "Apagado en", "Télécommande avec cette application": "Usar esta app como mando", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Márcalo en el teléfono que hace de mando, no en el que controla el árbol. La app ya no arranca el motor: abre el mando del otro teléfono (la dirección y el código aparecen en su bloque Mando a distancia), y los botones de la notificación controlan ese mismo teléfono.", "Adresse, ex. http://192.168.1.20:8170": "Dirección, p. ej. http://192.168.1.20:8170", "Utiliser": "Usar", "Disponible seulement dans l'appli Android.": "Solo disponible en la app de Android.", "Écris l'adresse et le code à 4 chiffres.": "Escribe la dirección y el código de 4 cifras.", "Du centre vers le haut et le bas": "Del centro hacia arriba y abajo", "Du haut et du bas vers le centre": "Desde arriba y abajo hacia el centro"}, "de": {"Bandes de couleurs": "Farbbänder", "Spirale": "Spirale", "Phare tournant": "Drehleuchte", "Anneaux du centre": "Ringe aus der Mitte", "Vague qui remplit": "Füllende Welle", "Grosse vague": "Große Welle", "Dégradé qui défile": "Laufender Farbverlauf", "Respiration": "Atmung", "Rideau de scène": "Bühnenvorhang", "Guirlandes empilées": "Gestapelte Lichterketten", "Plasma": "Plasma", "Scintillements": "Funkeln", "Cascade scintillante": "Funkelnde Kaskade", "Neige": "Schnee", "Congère de neige": "Schneewehe", "Illumination du sapin": "Baumbeleuchtung", "Bougies": "Kerzen", "Feu": "Feuer", "Feux d'artifice": "Feuerwerk", "Compte à rebours": "Countdown", "Poussière de fée": "Feenstaub", "Lucioles": "Glühwürmchen", "Tornade enchantée": "Verzauberter Wirbelsturm", "Double hélice": "Doppelhelix", "Comètes magiques": "Magische Kometen", "Papillon": "Schmetterling", "Vitrail": "Buntglasfenster", "Lampe à lave": "Lavalampe", "Onde de choc": "Schockwelle", "Aurore boréale": "Polarlicht", "Galaxie": "Galaxie", "Kaléidoscope": "Kaleidoskop", "Éclairs": "Blitze", "Pluie de météores": "Meteoritenregen", "Bulle voyageuse": "Wandernde Blase", "Bulles qui éclatent": "Platzende Blasen", "Cœurs qui montent": "Aufsteigende Herzen", "Cœur battant": "Schlagendes Herz", "Citrouilles": "Kürbisse", "Chauves-souris": "Fledermäuse", "Fantômes": "Geister", "Feuilles d'automne": "Herbstblätter", "Confettis": "Konfetti", "Ballons": "Luftballons", "Gâteau d'anniversaire": "Geburtstagstorte", "Fusées de fête": "Partyraketen", "Boule disco": "Discokugel", "Égaliseur": "Equalizer", "Ola du stade": "Stadionwelle", "Océan": "Ozean", "Fleurs qui éclosent": "Aufblühende Blumen", "Sucre d'orge": "Zuckerstange", "Cadeaux": "Geschenke", "Lames tournantes": "Drehende Klingen", "Gyroscope fou": "Verrücktes Gyroskop", "Damier 3D": "3D-Schachbrett", "Culbuto": "Stehaufmännchen", "Balles rebondissantes": "Hüpfende Bälle", "Tremblement de terre": "Erdbeben", "Machine à laver": "Waschmaschine", "Big bang": "Urknall", "Trou noir": "Schwarzes Loch", "Glitch": "Glitch", "Ascenseurs fous": "Verrückte Aufzüge", "Gelée tremblotante": "Wackelpudding", "Laser éventail": "Laser-Fächer", "Laser balayage": "Laser-Sweep", "Lasers croisés": "Gekreuzte Laser", "Laser show": "Lasershow", "Pluie de lasers": "Laserregen", "Projecteurs": "Scheinwerfer", "Basses": "Bass", "Bandes en sens inverse": "Gegenläufige Bänder", "Spirales contraires": "Gegenläufige Spiralen", "Petits serpents": "Kleine Schlangen", "Pluie numérique": "Digitaler Regen", "Ping-pong de lumière": "Licht-Pingpong", "Boule à facettes": "Spiegelkugel", "Stroboscope": "Stroboskop", "Tunnel de lumière": "Lichttunnel", "Spectre musical": "Musikspektrum", "Pulsations": "Pulsieren", "Flash au rythme": "Blitz im Takt", "Niveau de volume": "Lautstärkepegel", "Formes": "Formen", "Noël": "Weihnachten", "Magie": "Magie", "Fêtes & saisons": "Feste & Jahreszeiten", "Déjantés 3D": "Verrücktes 3D", "Boîte de nuit": "Nachtclub", "Musique": "Musik", "Bas vers haut": "Von unten nach oben", "Haut vers bas": "Von oben nach unten", "Gauche vers droite": "Von links nach rechts", "Droite vers gauche": "Von rechts nach links", "Arrière vers avant": "Von hinten nach vorn", "Avant vers arrière": "Von vorn nach hinten", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Von der Mitte nach außen", "Autour du sapin": "Um den Baum", "Fondu": "Überblendung", "Balayage vers le haut": "Wischen nach oben", "Balayage vers le bas": "Wischen nach unten", "Balayage gauche-droite": "Wischen links-rechts", "Balayage arrière-avant": "Wischen hinten-vorn", "Spirale magique": "Magische Spirale", "Depuis le centre": "Von der Mitte aus", "Étincelles magiques": "Magische Funken", "Passage par le noir": "Über Schwarz", "Éclair blanc": "Weißer Blitz", "Pixels aléatoires": "Zufällige Pixel", "Aucune": "Keine", "En bas": "Unten", "Au centre": "In der Mitte", "En haut": "Oben", "À gauche": "Links", "À droite": "Rechts", "En bas et en haut": "Unten und oben", "Les deux coins du bas": "Die beiden unteren Ecken", "Ajouter la lumière": "Licht addieren", "Poser par-dessus": "Darüberlegen", "Luminosité au rythme": "Helligkeit im Takt", "Vitesse selon le volume": "Tempo nach Lautstärke", "Luminosité et vitesse": "Helligkeit und Tempo", "Anneaux à chaque temps fort": "Ringe bei jedem Beat", "Calme la torsion": "Beruhigt die Verdrehung", "Densité des boules": "Dichte der Kugeln", "Douceur du bord": "Weichheit des Rands", "Durée de chaque éclair": "Dauer jedes Blitzes", "Envergure": "Spannweite", "Faisceaux par source": "Strahlen pro Quelle", "Fondu entre les bandes": "Überblendung zwischen den Bändern", "Force des secousses": "Stärke der Erschütterungen", "Hauteur de la lumière": "Höhe des Lichts", "Hauteur des colonnes": "Höhe der Spalten", "Hauteur des flammes": "Höhe der Flammen", "Hauteur du rideau": "Höhe des Vorhangs", "Hauteur maximale": "Maximale Höhe", "Largeur de la ola": "Breite der Welle", "Largeur de la vague": "Breite der Welle", "Largeur des anneaux (100 = collés)": "Breite der Ringe (100 = Kante an Kante)", "Largeur des bandes (100 = collées)": "Breite der Bänder (100 = Kante an Kante)", "Largeur des bras": "Breite der Arme", "Largeur des couleurs": "Breite der Farben", "Largeur des faisceaux": "Breite der Strahlen", "Largeur des faisceaux (100 = collés)": "Breite der Strahlen (100 = Kante an Kante)", "Largeur des flammes": "Breite der Flammen", "Largeur des pixels": "Breite der Pixel", "Largeurs qui changent au hasard": "Zufällig wechselnde Breiten", "Longueur de la cascade": "Länge der Kaskade", "Longueur de la traîne": "Länge des Schweifs", "Longueur de la traînée": "Länge des Schweifs", "Longueur des serpents": "Länge der Schlangen", "Longueur des traits": "Länge der Striche", "Longueur des traînées": "Länge der Schweife", "Nombre d'anneaux": "Anzahl der Ringe", "Nombre d'explosions": "Anzahl der Explosionen", "Nombre d'étages": "Anzahl der Etagen", "Nombre de balles": "Anzahl der Bälle", "Nombre de ballons": "Anzahl der Ballons", "Nombre de bandes": "Anzahl der Bänder", "Nombre de bougies": "Anzahl der Kerzen", "Nombre de branches": "Anzahl der Äste", "Nombre de bras": "Anzahl der Arme", "Nombre de bulles": "Anzahl der Blasen", "Nombre de cadeaux": "Anzahl der Geschenke", "Nombre de cercles": "Anzahl der Kreise", "Nombre de chauves-souris": "Anzahl der Fledermäuse", "Nombre de citrouilles": "Anzahl der Kürbisse", "Nombre de colonnes": "Anzahl der Spalten", "Nombre de comètes": "Anzahl der Kometen", "Nombre de couleurs en rond": "Anzahl der Farben im Kreis", "Nombre de couloirs": "Anzahl der Bahnen", "Nombre de cœurs": "Anzahl der Herzen", "Nombre de disques": "Anzahl der Scheiben", "Nombre de faisceaux": "Anzahl der Strahlen", "Nombre de fantômes": "Anzahl der Geister", "Nombre de feuilles": "Anzahl der Blätter", "Nombre de fleurs": "Anzahl der Blumen", "Nombre de flocons": "Anzahl der Flocken", "Nombre de fusées": "Anzahl der Raketen", "Nombre de fées": "Anzahl der Feen", "Nombre de lames": "Anzahl der Klingen", "Nombre de lucioles": "Anzahl der Glühwürmchen", "Nombre de morceaux": "Anzahl der Stücke", "Nombre de météores": "Anzahl der Meteore", "Nombre de projecteurs": "Anzahl der Scheinwerfer", "Nombre de quartiers": "Anzahl der Segmente", "Nombre de serpents": "Anzahl der Schlangen", "Nombre de torsades": "Anzahl der Windungen", "Nombre de tours": "Anzahl der Umdrehungen", "Nombre de tranches": "Anzahl der Scheiben", "Part de facettes allumées": "Anteil beleuchteter Facetten", "Profondeur (100 = jusqu'au noir)": "Tiefe (100 = bis Schwarz)", "Quantité d'éclats": "Menge der Funken", "Quantité d'étoiles": "Menge der Sterne", "Quantité de confettis": "Menge des Konfettis", "Quantité de traits": "Menge der Striche", "Rythme des éclairs": "Rhythmus der Blitze", "Scintillement des boules": "Funkeln der Kugeln", "Taille de la bulle": "Größe der Blase", "Taille de la galaxie": "Größe der Galaxie", "Taille des ailes": "Größe der Flügel", "Taille des balles": "Größe der Bälle", "Taille des ballons": "Größe der Ballons", "Taille des boules": "Größe der Kugeln", "Taille des bulles": "Größe der Blasen", "Taille des cadeaux": "Größe der Geschenke", "Taille des cases": "Größe der Felder", "Taille des chiffres": "Größe der Ziffern", "Taille des citrouilles": "Größe der Kürbisse", "Taille des confettis": "Größe des Konfettis", "Taille des couches": "Größe der Schichten", "Taille des cœurs": "Größe der Herzen", "Taille des explosions": "Größe der Explosionen", "Taille des facettes": "Größe der Facetten", "Taille des fantômes": "Größe der Geister", "Taille des feuilles": "Größe der Blätter", "Taille des flammes": "Größe der Flammen", "Taille des fleurs": "Größe der Blumen", "Taille des flocons": "Größe der Flocken", "Taille des gerbes": "Größe der Garben", "Taille des lucioles": "Größe der Glühwürmchen", "Taille des motifs": "Größe der Muster", "Taille des météores": "Größe der Meteore", "Taille des points": "Größe der Punkte", "Taille des ronds": "Größe der Kreise", "Taille des taches": "Größe der Flecken", "Taille des vagues": "Größe der Wellen", "Taille des zones qui flashent": "Größe der blitzenden Bereiche", "Taille des étoiles": "Größe der Sterne", "Taille du cœur": "Größe des Herzens", "Taille du gâteau": "Größe der Torte", "Torsion": "Verdrehung", "Écart des spirales": "Abstand der Spiralen", "Écart entre les bandes": "Abstand zwischen den Bändern", "Écart entre les tours": "Abstand zwischen den Windungen", "Épaisseur de l'onde": "Dicke der Welle", "Épaisseur de l'éclair": "Dicke des Blitzes", "Épaisseur des anneaux": "Dicke der Ringe", "Épaisseur des brins": "Dicke der Fäden", "Épaisseur des cercles": "Dicke der Kreise", "Épaisseur des disques": "Dicke der Scheiben", "Épaisseur des joints noirs": "Dicke der schwarzen Fugen", "Épaisseur des lames": "Dicke der Klingen", "Épaisseur des ondes": "Dicke der Wellen", "Allumer sur le sapin": "Auf dem Baum einschalten", "● Allumé sur le sapin (toucher pour arrêter)": "● Auf dem Baum an (zum Stoppen tippen)", "Calques (effets superposés)": "Ebenen (übereinanderliegende Effekte)", "Mélange": "Mischung", "Retirer": "Entfernen", "Effet": "Effekt", "Couleurs": "Farben", "Autre": "Andere", "Supprimer": "Löschen", "Supprimer cette couleur": "Diese Farbe löschen", "Couleur sur mesure": "Eigene Farbe", "Plus ou moins de blanc": "Mehr oder weniger Weiß", "Tout en arc-en-ciel": "Alles in Regenbogenfarben", "Réglages": "Einstellungen", "🎲 Aléatoire pour cet effet": "🎲 Zufall für diesen Effekt", "Point de départ": "Startpunkt", "Orientation": "Richtung", "Fond (derrière l'effet)": "Hintergrund (hinter dem Effekt)", "Couleur des scintillements": "Farbe des Funkelns", "Garder cet effet": "Diesen Effekt behalten", "⭐ Enregistrer": "⭐ Speichern", "Effets où le hasard pioche": "Effekte, aus denen der Zufall wählt", "Tous": "Alle", "Aucun": "Keine", "Choisir effet par effet": "Effekt für Effekt wählen", "Style": "Stil", "Calques par effet": "Ebenen pro Effekt", "🎲 Un effet au hasard": "🎲 Ein zufälliger Effekt", "⭐ Enregistrer l'effet affiché": "⭐ Angezeigten Effekt speichern", "Créer un spectacle au hasard": "Zufällige Show erstellen", "Nombre d'effets": "Anzahl der Effekte", "Durées automatiques": "Automatische Dauer", "Secondes par effet": "Sekunden pro Effekt", "Créer et lancer": "Erstellen und starten", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Ersetzt die aktuelle Wiedergabeliste. Die Dauer jedes Effekts schwankt um den gewählten Wert.", "💾 Enregistrer ce spectacle": "💾 Diese Show speichern", "Mode DJ automatique": "Automatischer DJ-Modus", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Gruppen, aus denen der DJ wählt (keine = alle Effekte):", "Le sapin écoute la musique": "Der Baum hört die Musik", "🎤 Écouter la musique": "🎤 Musik hören", "■ Arrêter l’écoute": "■ Hören beenden", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "Das Telefon hört per Mikrofon zu: leg es neben den Lautsprecher. Lass diese Seite offen und den Bildschirm an. Die Effekte der Familie „Musik“ folgen dem Rhythmus; ohne Mikrofon spielen sie einen Beispielrhythmus.", "Sensibilité": "Empfindlichkeit", "Tous les effets": "Alle Effekte", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "„Alle Effekte“: Licht und/oder Tempo jedes beliebigen Effekts folgt der Musik.", "Mes effets enregistrés": "Meine gespeicherten Effekte", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoriten: allgemeine Effekte · 🎵 Musik-Favoriten: Effekte für Musikstimmungen. Beide Auswahlen stehen im Zufall und im DJ-Modus zur Verfügung.", "⏮ Précédent": "⏮ Zurück", "▶ Lancer": "▶ Start", "Suivant ⏭": "Weiter ⏭", "En boucle": "Wiederholen", "Stop": "Stopp", "💾 Enregistrer l'effet en cours": "💾 Aktuellen Effekt speichern", "Durée (secondes)": "Dauer (Sekunden)", "Ajouter l'effet en cours": "Aktuellen Effekt hinzufügen", "Même durée pour tous": "Gleiche Dauer für alle", "Appliquer": "Anwenden", "🔀 Mélanger la liste": "🔀 Liste mischen", "🎲 Transitions au hasard": "🎲 Zufällige Übergänge", "💾 Enregistrer la liste": "💾 Liste speichern", "Mes listes enregistrées": "Meine gespeicherten Listen", "Les effets de la liste": "Die Effekte der Liste", "Chercher mes guirlandes": "Meine Lichterketten suchen", "Ajouter": "Hinzufügen", "Luminosité": "Helligkeit", "Inverser haut et bas": "Oben und unten vertauschen", "Inverser avant et arrière": "Vorne und hinten vertauschen", "Diagnostic": "Diagnose", "Effets": "Effekte", "Hasard": "Zufall", "Mes effets": "Meine Effekte", "Liste": "Liste", "Guirlandes": "Lichterketten", "Nom de la liste": "Name der Liste", "ou adresse IP": "oder IP-Adresse", "+ Calque": "+ Ebene", "+ Liste": "+ Liste", "Accélérations sur les basses": "Beschleunigungen bei Bässen", "Ambiance : calme ← → dynamique": "Stimmung: ruhig ← → lebhaft", "Aucun effet dans cette sélection.": "Kein Effekt in dieser Auswahl.", "Aucune liste enregistrée.": "Keine gespeicherte Liste.", "Changements de couleurs sur les drops": "Farbwechsel bei Drops", "Choisis au moins un effet.": "Wähle mindestens einen Effekt.", "Favoris musique": "Musik-Favoriten", "Mes favoris": "Meine Favoriten", "Flashs généraux sur les basses": "Allgemeine Blitze bei Bässen", "Luminosité du fond (0 = éteint)": "Hintergrundhelligkeit (0 = aus)", "Luminosité sur les temps forts": "Helligkeit bei starken Beats", "Marche arrière sur les gros drops": "Rückwärtslauf bei großen Drops", "Mouvement au tempo (à-coups sur chaque temps)": "Bewegung im Tempo (Ruck bei jedem Beat)", "Probabilité de scintillement": "Funkelwahrscheinlichkeit", "Ralentis sur les gros drops": "Zeitlupe bei großen Drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Noch nichts. Tippe unter Effekte auf „Speichern“.", "Scintillements ajoutés": "Hinzugefügtes Funkeln", "Scintillements dans … des effets": "Funkeln in … der Effekte", "Transition quand la liste reboucle": "Übergang beim Neustart der Liste", "Transitions : douces ← → vives": "Übergänge: sanft ← → lebhaft", "Vitesse des effets": "Tempo der Effekte", "DJ arrêté.": "DJ gestoppt.", "en attente de musique (ambiance douce)": "wartet auf Musik (sanfte Stimmung)", "■ Arrêter le mode DJ": "■ DJ-Modus beenden", "🤖 Lancer le mode DJ": "🤖 DJ-Modus starten", "★ Favori": "★ Favorit", "☆ Favori": "☆ Favorit", "★ Favoris": "★ Favoriten", "🎵 Ajouter aux favoris musique": "🎵 Zu Musik-Favoriten hinzufügen", "🎵 Retirer des favoris musique": "🎵 Aus Musik-Favoriten entfernen", "⭐ Mes favoris": "⭐ Meine Favoriten", "🎵 Favoris musique": "🎵 Musik-Favoriten", "✓ Enregistré dans Mes effets": "✓ In Meine Effekte gespeichert", "Programme arrêté sur le téléphone.": "Das Programm wurde auf dem Telefon beendet.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "Die Engine ist gestoppt. Schließe die App und öffne sie neu.", "intense": "intensiv", "calme": "ruhig", "Calme": "Ruhig", "Dynamique": "Lebhaft", "Spectacle au hasard": "Zufällige Show", "Ma liste": "Meine Liste", "Ma spirale": "Meine Spirale", "Aide": "Hilfe", "Langue": "Sprache", "Fermer": "Schließen", "Que fait cet effet ?": "Was macht dieser Effekt?", "Appuie sur Chercher mes guirlandes.": "Tippe auf „Meine Lichterketten suchen“.", "Aucune guirlande connectée.": "Keine Lichterkette verbunden.", "Recherche en cours (jusqu'à 20 secondes)...": "Suche läuft (bis zu 20 Sekunden)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Keine Lichterkette gefunden. Prüfe das WLAN.", "Connecte d'abord une guirlande.": "Verbinde zuerst eine Lichterkette.", "Arc-en-ciel": "Regenbogen", "Vitesse": "Tempo", "maximum": "Maximum", "Fréquence des changements d'effet": "Häufigkeit der Effektwechsel", "En cours": "Läuft gerade", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Tipp: Damit der Bildschirm bei Musik an bleibt, aktiviere in den Android-Entwickleroptionen „Aktiv lassen“ (der Bildschirm bleibt an, solange das Telefon lädt) oder nutze eine App aus dem Play Store, die den Bildschirm anlässt. Mehr in der Hilfe ❓.", "Plages horaires": "Zeitpläne", "Activer les plages horaires": "Zeitpläne aktivieren", "Luminosité de nuit": "Nachthelligkeit", "Jour": "Tag", "Nuit": "Nacht", "Éteint": "Aus", "+ Ajouter une plage": "+ Zeitraum hinzufügen", "à": "bis", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Tag: normale Helligkeit. Nacht: reduzierte Helligkeit. Aus: Der Baum bleibt dunkel. Außerhalb aller Zeiträume gilt der Tagmodus. Die Zeitpläne schalten den Baum von selbst ein und aus.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "Das Mikrofon startet automatisch mit dem DJ-Modus und stoppt mit ihm.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Bei den Bässen: allgemeine Blitze und Beschleunigungen. Bei großen Drops: Zeitlupe, Rückwärtslauf, Farb- und Effektwechsel. Das Funkeln hängt nicht vom Bass ab: bei 0 % gibt es keins, sonst erscheinen zufällig Salven greller Punkte. Ohne Mikrofon bleibt der DJ in sanfter Stimmung.", "Neige qui s'accumule": "Schnee, der sich auftürmt", "Sablier liquide": "Flüssige Sanduhr", "Sablier de sable": "Sanduhr mit Sand", "Tetris": "Tetris", "Nombre de filets": "Anzahl der Fäden", "Épaisseur du filet": "Dicke des Fadens", "Taille du sablier": "Größe der Sanduhr", "Épaisseur de la neige": "Schneehöhe", "Nombre de gouttes": "Anzahl der Tropfen", "Largeur des ondulations": "Breite der Wellen", "Taille des ondulations": "Größe der Wellen", "Vague douce": "Sanfte Welle", "Vers le centre": "Zur Mitte", "Persiennes": "Jalousien", "Rideau qui s'ouvre": "Sich öffnender Vorhang", "Cascade de colonnes": "Säulenkaskade", "Flash coloré": "Farbblitz", "Bandes alternées": "Wechselnde Streifen", "Anneau lumineux": "Leuchtring", "Durée moyenne d'un effet": "Durchschnittliche Effektdauer", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Tag: normale Helligkeit. Nacht: reduzierte Helligkeit. Außerhalb der Zeiträume ist der Baum aus. Die Zeiträume schalten den Baum von selbst ein und aus.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Gruppen, aus denen der DJ wählt (keine = alle Effekte)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "DJ-Modus: Lass den Bildschirm des Telefons an und die App geöffnet, sonst wird die Musik nicht mehr gehört und die Lichterketten frieren ein. Lies die Hilfe (Knopf ❓ Hilfe am Baum) oder die README für Tipps.", "OK, lancer le mode DJ": "OK, DJ-Modus starten", "Lire l'aide": "Hilfe lesen", "Télécommande": "Fernbedienung", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Steuerung von einem anderen Gerät im selben WLAN erlauben", "Code à 4 chiffres": "4-stelliger Code", "Enregistrer le code": "Code speichern", "Adresse à ouvrir :": "Zu öffnende Adresse:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "Öffne auf dem anderen Gerät (iPhone, Tablet, Computer) die Adresse im Browser und gib den Code ein. Dieses Telefon muss eingeschaltet bleiben, mit geöffneter App. Aktiviere die Fernbedienung nur in einem vertrauenswürdigen WLAN.", "Version": "Version", "Rechercher une mise à jour": "Nach Updates suchen", "Vérification en cours…": "Prüfung läuft…", "Tu as la dernière version.": "Du hast die neueste Version.", "Impossible de vérifier (pas de connexion ?).": "Prüfung nicht möglich (keine Verbindung?).", "Nouvelle version disponible :": "Neue Version verfügbar:", "Ouvrir la page de téléchargement": "Download-Seite öffnen", "secondes": "Sekunden", "Réduire": "Einklappen", "Aperçu": "Vorschau", "Douceur des scintillements": "Weichheit der Funkeleffekte", "Au hasard": "Zufällig", "Balayage": "Wischen", "Vague": "Welle", "Mélangées": "Gemischt", "L'une après l'autre": "Nacheinander", "Liste de lecture": "Wiedergabeliste", "Mode DJ": "DJ-Modus", "Sans changement": "Unverändert", "Cette plage empiète sur une autre plage.": "Dieser Zeitraum überschneidet sich mit einem anderen.", "Le début et la fin sont identiques.": "Anfang und Ende sind gleich.", "Durée totale :": "Gesamtdauer:", "Code actuel :": "Aktueller Code:", "Code enregistré": "Code gespeichert", "Effets et listes": "Effekte und Listen", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exportiere deine Effekte und Listen in eine Datei, um sie zu sichern oder zu teilen, und importiere sie auf einem anderen Telefon.", "Exporter mes favoris": "Meine Favoriten exportieren", "Exporter la liste en cours": "Aktuelle Liste exportieren", "Exporter mes listes enregistrées": "Meine gespeicherten Listen exportieren", "Importer un fichier": "Datei importieren", "Import terminé.": "Import abgeschlossen.", "Fichier non reconnu.": "Datei nicht erkannt.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Entwickelt von Claude, einer KI, auf Wunsch eines sturen Menschen, der einen Baum wollte, der schöner blinkt als der der Nachbarn.", "Luminosité de l'effet": "Helligkeit des Effekts", "Écoulement": "Fluss", "Filet": "Strahl", "Gouttes": "Tropfen", "Épaisseur du filet ou des gouttes": "Dicke des Strahls oder Tropfengröße", "Couleur fixe": "Feste Farbe", "Fondu entre les couleurs": "Übergang zwischen den Farben", "Respiration (0 = parfaitement fixe)": "Atmen (0 = völlig starr)", "Allumer automatiquement au démarrage": "Beim Start automatisch einschalten", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Beim Start der App schaltet sich der Baum von selbst wieder ein, mit dem, was vorher lief (Liste oder DJ-Modus). Ist der Zeitplan aktiv, entscheidet er.", "Sauvegarde complète": "Vollständige Sicherung", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Eine einzige Datei mit deinen Effekten, Favoriten, Listen, Zeitplänen, DJ-Einstellungen und Lichterketten, um das Handy zu wechseln oder nach einer Neuinstallation alles wiederzufinden. Der Fernbedienungscode ist nicht enthalten.", "Sauvegarder tout": "Alles sichern", "Restaurer une sauvegarde": "Sicherung wiederherstellen", "Ça remplace tout : touche encore pour confirmer": "Das ersetzt alles: zum Bestätigen nochmal tippen", "Sauvegarde restaurée.": "Sicherung wiederhergestellt.", "Fichier de sauvegarde non reconnu.": "Sicherungsdatei nicht erkannt.", "Générateur de GIF": "GIF-Generator", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Erstelle ein animiertes GIF zum Senden an die Twinkly-App.", "Ouvrir le générateur de GIF": "GIF-Generator öffnen", "Lun": "Mo", "Mar": "Di", "Mer": "Mi", "Jeu": "Do", "Ven": "Fr", "Sam": "Sa", "Dim": "So", "Dupliquer": "Duplizieren", "Du centre vers les côtés": "Von der Mitte nach außen", "Des côtés vers le centre": "Von den Seiten zur Mitte", "De haut en bas": "Von oben nach unten", "De bas en haut": "Von unten nach oben", "De gauche à droite": "Von links nach rechts", "De droite à gauche": "Von rechts nach links", "Ambiance rapide": "Schnelle Stimmung", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tippe auf eine Stimmung: Der Baum geht an und das Licht läuft stundenlang in Schleife.", "Passer": "Überspringen", "Nouvel An": "Silvester", "Halloween": "Halloween", "Fête": "Party", "Aléatoire": "Zufall", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "Der DJ-Modus hört die Musik über das Mikrofon des Handys. Stelle die Empfindlichkeit ein:", "Bienvenue dans Sapin Studio": "Willkommen bei Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Ich suche deine Lichterketten im Netzwerk. Dieses Handy muss im selben WLAN sein wie die Lichterketten.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Achtung: Lichteffekte (Blitze, Stroboskop, schnelles Blinken) können Menschen beeinträchtigen, die empfindlich auf Blitzlicht reagieren oder an photosensibler Epilepsie leiden.", "J'ai compris, on commence": "Verstanden, los geht's", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Die Effekte der Familie Musik reagieren auf Geräusche: Sie nutzen das Mikrofon des Handys. Erlaube das Mikrofon, wenn danach gefragt wird, und lass den Bildschirm an, solange es läuft: Geht der Bildschirm aus, stoppt das Mikrofon und diese Effekte bewegen sich nicht mehr.", "Journal de l'appli": "App-Protokoll", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Unerwartete Stopps der App und Verbindungsverluste zu den Lichterketten, um zu verstehen, was passiert ist.", "Exporter": "Exportieren", "Vider": "Leeren", "Touche encore pour vider": "Zum Leeren nochmal tippen", "Aucun événement pour l'instant.": "Noch keine Ereignisse.", "Rechercher automatiquement les mises à jour": "Automatisch nach Updates suchen", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Beim Start, höchstens einmal am Tag, liest die App auf GitHub die Nummer der neuesten Version. Es wird nichts von dir gesendet. Das ist die einzige Internetverbindung der App.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Beim Start, höchstens einmal am Tag, liest die App auf GitHub die Nummer der neuesten Version. Es wird nichts von dir gesendet. Du kannst es hier oder später im Tab Lichterketten abwählen.", "Télécharger": "Herunterladen", "Eau qui remplit": "Füllendes Wasser", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Die Zeitpläne haben Vorrang: die Stimmung läuft während eines Zeitfensters und endet mit ihm.", "Images par seconde envoyées": "Gesendete Bilder pro Sekunde", "Connexion": "Verbindung", "Automatismes": "Automatik", "Sauvegardes": "Sicherungen", "Outils et version": "Werkzeuge und Version", "Scintillements dans": "Funkeln in", "des effets": "der Effekte", "Luminosité globale": "Gesamthelligkeit", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "Die Nachthelligkeit wirkt nur mit Zeitplänen (Nachtmodus).", "Tester la fluidité (10 s)": "Flüssigkeit testen (10 s)", "Largeur des comètes": "Breite der Kometen", "Largeur de l'ondulation": "Breite der Welle", "Taille de l'explosion": "Größe der Explosion", "Spéciaux": "Spezial", "auto": "auto", "Mesure approximative.": "Ungefähre Messung.", "Allume d'abord le sapin, puis relance le test.": "Schalte zuerst den Baum ein und starte den Test erneut.", "Mesure en cours :": "Messung läuft:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Sowohl das Telefon als auch das Netzwerk zeigen Ruckler.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "Das Problem liegt eher beim Telefon: Es sendet die Bilder unregelmäßig.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "Das Problem liegt eher im Netzwerk: Die Lichterketten antworten schlecht oder langsam.", "Tout va bien : l'envoi est régulier.": "Alles gut: Das Senden ist gleichmäßig.", "Plus longue pause :": "Längste Pause:", "cadence :": "Rate:", "images par seconde (objectif": "Bilder pro Sekunde (Ziel", "réponse des guirlandes :": "Antwort der Lichterketten:", "aucune": "keine", "erreurs réseau :": "Netzwerkfehler:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "Standard 15, was die Lichterketten meist melden. Höher bringt oft nichts und das Telefon arbeitet mehr; niedriger wirken schnelle Bewegungen weniger flüssig. Wenn der Baum ruckelt, probiere mehrere Werte.", "Compte à rebours automatique le 31 décembre": "Automatischer Countdown am 31. Dezember", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Am 31. Dezember um 23:59:50 Uhr zeigt der Baum 10, 9, 8… und endet um Mitternacht mit dem Feuerwerk, auch wenn er aus war. Danach läuft alles wie vorher weiter. Die App muss geöffnet bleiben.", "Effet précédent": "Vorheriger Effekt", "Effet suivant": "Nächster Effekt", "Éteindre dans": "Ausschalten in", "Lancer": "Starten", "Annuler": "Abbrechen", "Extinction dans": "Ausschalten in", "Télécommande avec cette application": "Diese App als Fernbedienung nutzen", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Aktiviere dies auf dem Telefon, das als Fernbedienung dient, nicht auf dem, das den Baum steuert. Die App startet die Steuerung nicht mehr: Sie öffnet die Fernbedienung des anderen Telefons (Adresse und Code stehen dort im Block Fernbedienung), und die Benachrichtigungstasten steuern dasselbe Telefon.", "Adresse, ex. http://192.168.1.20:8170": "Adresse, z. B. http://192.168.1.20:8170", "Utiliser": "Verwenden", "Disponible seulement dans l'appli Android.": "Nur in der Android-App verfügbar.", "Écris l'adresse et le code à 4 chiffres.": "Gib die Adresse und den 4-stelligen Code ein.", "Du centre vers le haut et le bas": "Von der Mitte nach oben und unten", "Du haut et du bas vers le centre": "Von oben und unten zur Mitte"}, "pt": {"Bandes de couleurs": "Faixas de cores", "Spirale": "Espiral", "Phare tournant": "Farol giratório", "Anneaux du centre": "Anéis do centro", "Vague qui remplit": "Onda que preenche", "Grosse vague": "Grande onda", "Dégradé qui défile": "Degradê em movimento", "Respiration": "Respiração", "Rideau de scène": "Cortina de palco", "Guirlandes empilées": "Pisca-piscas empilhados", "Plasma": "Plasma", "Scintillements": "Cintilações", "Cascade scintillante": "Cascata cintilante", "Neige": "Neve", "Congère de neige": "Monte de neve", "Illumination du sapin": "Iluminação da árvore", "Bougies": "Velas", "Feu": "Fogo", "Feux d'artifice": "Fogos de artifício", "Compte à rebours": "Contagem regressiva", "Poussière de fée": "Pó de fada", "Lucioles": "Vaga-lumes", "Tornade enchantée": "Tornado encantado", "Double hélice": "Dupla hélice", "Comètes magiques": "Cometas mágicos", "Papillon": "Borboleta", "Vitrail": "Vitral", "Lampe à lave": "Lâmpada de lava", "Onde de choc": "Onda de choque", "Aurore boréale": "Aurora boreal", "Galaxie": "Galáxia", "Kaléidoscope": "Caleidoscópio", "Éclairs": "Raios", "Pluie de météores": "Chuva de meteoros", "Bulle voyageuse": "Bolha viajante", "Bulles qui éclatent": "Bolhas que estouram", "Cœurs qui montent": "Corações que sobem", "Cœur battant": "Coração batendo", "Citrouilles": "Abóboras", "Chauves-souris": "Morcegos", "Fantômes": "Fantasmas", "Feuilles d'automne": "Folhas de outono", "Confettis": "Confete", "Ballons": "Balões", "Gâteau d'anniversaire": "Bolo de aniversário", "Fusées de fête": "Foguetes de festa", "Boule disco": "Globo de discoteca", "Égaliseur": "Equalizador", "Ola du stade": "Ola de estádio", "Océan": "Oceano", "Fleurs qui éclosent": "Flores que desabrocham", "Sucre d'orge": "Bengala doce", "Cadeaux": "Presentes", "Lames tournantes": "Lâminas giratórias", "Gyroscope fou": "Giroscópio maluco", "Damier 3D": "Tabuleiro 3D", "Culbuto": "João-bobo", "Balles rebondissantes": "Bolas quicando", "Tremblement de terre": "Terremoto", "Machine à laver": "Máquina de lavar", "Big bang": "Big bang", "Trou noir": "Buraco negro", "Glitch": "Glitch", "Ascenseurs fous": "Elevadores malucos", "Gelée tremblotante": "Gelatina tremida", "Laser éventail": "Laser leque", "Laser balayage": "Laser varredura", "Lasers croisés": "Lasers cruzados", "Laser show": "Show de laser", "Pluie de lasers": "Chuva de lasers", "Projecteurs": "Holofotes", "Basses": "Graves", "Bandes en sens inverse": "Faixas em sentido oposto", "Spirales contraires": "Espirais opostas", "Petits serpents": "Cobrinhas", "Pluie numérique": "Chuva digital", "Ping-pong de lumière": "Ping-pong de luz", "Boule à facettes": "Globo de espelhos", "Stroboscope": "Estroboscópio", "Tunnel de lumière": "Túnel de luz", "Spectre musical": "Espectro musical", "Pulsations": "Pulsações", "Flash au rythme": "Flash no ritmo", "Niveau de volume": "Nível de volume", "Formes": "Formas", "Noël": "Natal", "Magie": "Magia", "Fêtes & saisons": "Festas e estações", "Déjantés 3D": "Malucos 3D", "Boîte de nuit": "Balada", "Musique": "Música", "Bas vers haut": "De baixo para cima", "Haut vers bas": "De cima para baixo", "Gauche vers droite": "Da esquerda para a direita", "Droite vers gauche": "Da direita para a esquerda", "Arrière vers avant": "De trás para a frente", "Avant vers arrière": "Da frente para trás", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Do centro para fora", "Autour du sapin": "Ao redor da árvore", "Fondu": "Fusão", "Balayage vers le haut": "Varredura para cima", "Balayage vers le bas": "Varredura para baixo", "Balayage gauche-droite": "Varredura esquerda-direita", "Balayage arrière-avant": "Varredura trás-frente", "Spirale magique": "Espiral mágica", "Depuis le centre": "A partir do centro", "Étincelles magiques": "Faíscas mágicas", "Passage par le noir": "Passagem pelo preto", "Éclair blanc": "Flash branco", "Pixels aléatoires": "Pixels aleatórios", "Aucune": "Nenhuma", "En bas": "Embaixo", "Au centre": "No centro", "En haut": "Em cima", "À gauche": "À esquerda", "À droite": "À direita", "En bas et en haut": "Embaixo e em cima", "Les deux coins du bas": "Os dois cantos de baixo", "Ajouter la lumière": "Somar a luz", "Poser par-dessus": "Colocar por cima", "Luminosité au rythme": "Brilho no ritmo", "Vitesse selon le volume": "Velocidade conforme o volume", "Luminosité et vitesse": "Brilho e velocidade", "Anneaux à chaque temps fort": "Anéis a cada batida forte", "Calme la torsion": "Acalma a torção", "Densité des boules": "Densidade das bolas", "Douceur du bord": "Suavidade da borda", "Durée de chaque éclair": "Duração de cada raio", "Envergure": "Envergadura", "Faisceaux par source": "Feixes por fonte", "Fondu entre les bandes": "Fusão entre as faixas", "Force des secousses": "Força dos tremores", "Hauteur de la lumière": "Altura da luz", "Hauteur des colonnes": "Altura das colunas", "Hauteur des flammes": "Altura das chamas", "Hauteur du rideau": "Altura da cortina", "Hauteur maximale": "Altura máxima", "Largeur de la ola": "Largura da ola", "Largeur de la vague": "Largura da onda", "Largeur des anneaux (100 = collés)": "Largura dos anéis (100 = colados)", "Largeur des bandes (100 = collées)": "Largura das faixas (100 = coladas)", "Largeur des bras": "Largura dos braços", "Largeur des couleurs": "Largura das cores", "Largeur des faisceaux": "Largura dos feixes", "Largeur des faisceaux (100 = collés)": "Largura dos feixes (100 = colados)", "Largeur des flammes": "Largura das chamas", "Largeur des pixels": "Largura dos pixels", "Largeurs qui changent au hasard": "Larguras que mudam aleatoriamente", "Longueur de la cascade": "Comprimento da cascata", "Longueur de la traîne": "Comprimento do rastro", "Longueur de la traînée": "Comprimento do rastro", "Longueur des serpents": "Comprimento das cobras", "Longueur des traits": "Comprimento dos traços", "Longueur des traînées": "Comprimento dos rastros", "Nombre d'anneaux": "Número de anéis", "Nombre d'explosions": "Número de explosões", "Nombre d'étages": "Número de andares", "Nombre de balles": "Número de bolas", "Nombre de ballons": "Número de balões", "Nombre de bandes": "Número de faixas", "Nombre de bougies": "Número de velas", "Nombre de branches": "Número de galhos", "Nombre de bras": "Número de braços", "Nombre de bulles": "Número de bolhas", "Nombre de cadeaux": "Número de presentes", "Nombre de cercles": "Número de círculos", "Nombre de chauves-souris": "Número de morcegos", "Nombre de citrouilles": "Número de abóboras", "Nombre de colonnes": "Número de colunas", "Nombre de comètes": "Número de cometas", "Nombre de couleurs en rond": "Número de cores em círculo", "Nombre de couloirs": "Número de pistas", "Nombre de cœurs": "Número de corações", "Nombre de disques": "Número de discos", "Nombre de faisceaux": "Número de feixes", "Nombre de fantômes": "Número de fantasmas", "Nombre de feuilles": "Número de folhas", "Nombre de fleurs": "Número de flores", "Nombre de flocons": "Número de flocos", "Nombre de fusées": "Número de foguetes", "Nombre de fées": "Número de fadas", "Nombre de lames": "Número de lâminas", "Nombre de lucioles": "Número de vaga-lumes", "Nombre de morceaux": "Número de pedaços", "Nombre de météores": "Número de meteoros", "Nombre de projecteurs": "Número de holofotes", "Nombre de quartiers": "Número de segmentos", "Nombre de serpents": "Número de cobras", "Nombre de torsades": "Número de torções", "Nombre de tours": "Número de voltas", "Nombre de tranches": "Número de fatias", "Part de facettes allumées": "Proporção de facetas acesas", "Profondeur (100 = jusqu'au noir)": "Profundidade (100 = até o preto)", "Quantité d'éclats": "Quantidade de faíscas", "Quantité d'étoiles": "Quantidade de estrelas", "Quantité de confettis": "Quantidade de confete", "Quantité de traits": "Quantidade de traços", "Rythme des éclairs": "Ritmo dos raios", "Scintillement des boules": "Cintilação das bolas", "Taille de la bulle": "Tamanho da bolha", "Taille de la galaxie": "Tamanho da galáxia", "Taille des ailes": "Tamanho das asas", "Taille des balles": "Tamanho das bolas", "Taille des ballons": "Tamanho dos balões", "Taille des boules": "Tamanho das bolas", "Taille des bulles": "Tamanho das bolhas", "Taille des cadeaux": "Tamanho dos presentes", "Taille des cases": "Tamanho dos quadrados", "Taille des chiffres": "Tamanho dos dígitos", "Taille des citrouilles": "Tamanho das abóboras", "Taille des confettis": "Tamanho do confete", "Taille des couches": "Tamanho das camadas", "Taille des cœurs": "Tamanho dos corações", "Taille des explosions": "Tamanho das explosões", "Taille des facettes": "Tamanho das facetas", "Taille des fantômes": "Tamanho dos fantasmas", "Taille des feuilles": "Tamanho das folhas", "Taille des flammes": "Tamanho das chamas", "Taille des fleurs": "Tamanho das flores", "Taille des flocons": "Tamanho dos flocos", "Taille des gerbes": "Tamanho dos jatos", "Taille des lucioles": "Tamanho dos vaga-lumes", "Taille des motifs": "Tamanho dos padrões", "Taille des météores": "Tamanho dos meteoros", "Taille des points": "Tamanho dos pontos", "Taille des ronds": "Tamanho das bolinhas", "Taille des taches": "Tamanho das manchas", "Taille des vagues": "Tamanho das ondas", "Taille des zones qui flashent": "Tamanho das áreas que piscam", "Taille des étoiles": "Tamanho das estrelas", "Taille du cœur": "Tamanho do coração", "Taille du gâteau": "Tamanho do bolo", "Torsion": "Torção", "Écart des spirales": "Espaçamento das espirais", "Écart entre les bandes": "Espaço entre as faixas", "Écart entre les tours": "Espaço entre as voltas", "Épaisseur de l'onde": "Espessura da onda", "Épaisseur de l'éclair": "Espessura do raio", "Épaisseur des anneaux": "Espessura dos anéis", "Épaisseur des brins": "Espessura dos fios", "Épaisseur des cercles": "Espessura dos círculos", "Épaisseur des disques": "Espessura dos discos", "Épaisseur des joints noirs": "Espessura das juntas pretas", "Épaisseur des lames": "Espessura das lâminas", "Épaisseur des ondes": "Espessura das ondas", "Allumer sur le sapin": "Acender na árvore", "● Allumé sur le sapin (toucher pour arrêter)": "● Aceso na árvore (toque para parar)", "Calques (effets superposés)": "Camadas (efeitos sobrepostos)", "Mélange": "Mistura", "Retirer": "Remover", "Effet": "Efeito", "Couleurs": "Cores", "Autre": "Outro", "Supprimer": "Excluir", "Supprimer cette couleur": "Excluir esta cor", "Couleur sur mesure": "Cor personalizada", "Plus ou moins de blanc": "Mais ou menos branco", "Tout en arc-en-ciel": "Tudo em arco-íris", "Réglages": "Ajustes", "🎲 Aléatoire pour cet effet": "🎲 Aleatório para este efeito", "Point de départ": "Ponto de partida", "Orientation": "Direção", "Fond (derrière l'effet)": "Fundo (atrás do efeito)", "Couleur des scintillements": "Cor das cintilações", "Garder cet effet": "Manter este efeito", "⭐ Enregistrer": "⭐ Salvar", "Effets où le hasard pioche": "Efeitos entre os quais o acaso escolhe", "Tous": "Todos", "Aucun": "Nenhum", "Choisir effet par effet": "Escolher efeito por efeito", "Style": "Estilo", "Calques par effet": "Camadas por efeito", "🎲 Un effet au hasard": "🎲 Um efeito aleatório", "⭐ Enregistrer l'effet affiché": "⭐ Salvar o efeito exibido", "Créer un spectacle au hasard": "Criar um show aleatório", "Nombre d'effets": "Número de efeitos", "Durées automatiques": "Durações automáticas", "Secondes par effet": "Segundos por efeito", "Créer et lancer": "Criar e iniciar", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Substitui a lista de reprodução atual. A duração de cada efeito varia em torno do valor escolhido.", "💾 Enregistrer ce spectacle": "💾 Salvar este show", "Mode DJ automatique": "Modo DJ automático", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temas entre os quais o DJ escolhe (nenhum = todos os efeitos):", "Le sapin écoute la musique": "A árvore escuta a música", "🎤 Écouter la musique": "🎤 Ouvir a música", "■ Arrêter l’écoute": "■ Parar de ouvir", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "O telefone escuta com o microfone: coloque-o perto da caixa de som. Mantenha esta página aberta e a tela acesa. Os efeitos da família «Música» seguem o ritmo; sem microfone tocam um ritmo de exemplo.", "Sensibilité": "Sensibilidade", "Tous les effets": "Todos os efeitos", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Todos os efeitos»: a luz e/ou a velocidade de qualquer efeito segue a música.", "Mes effets enregistrés": "Meus efeitos salvos", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoritos: efeitos gerais · 🎵 Favoritos de música: efeitos reservados a climas musicais. As duas seleções estão disponíveis em Acaso e no modo DJ.", "⏮ Précédent": "⏮ Anterior", "▶ Lancer": "▶ Iniciar", "Suivant ⏭": "Próximo ⏭", "En boucle": "Em loop", "Stop": "Parar", "💾 Enregistrer l'effet en cours": "💾 Salvar o efeito atual", "Durée (secondes)": "Duração (segundos)", "Ajouter l'effet en cours": "Adicionar o efeito atual", "Même durée pour tous": "Mesma duração para todos", "Appliquer": "Aplicar", "🔀 Mélanger la liste": "🔀 Embaralhar a lista", "🎲 Transitions au hasard": "🎲 Transições aleatórias", "💾 Enregistrer la liste": "💾 Salvar a lista", "Mes listes enregistrées": "Minhas listas salvas", "Les effets de la liste": "Os efeitos da lista", "Chercher mes guirlandes": "Procurar meus pisca-piscas", "Ajouter": "Adicionar", "Luminosité": "Brilho", "Inverser haut et bas": "Inverter cima e baixo", "Inverser avant et arrière": "Inverter frente e trás", "Diagnostic": "Diagnóstico", "Effets": "Efeitos", "Hasard": "Acaso", "Mes effets": "Meus efeitos", "Liste": "Lista", "Guirlandes": "Pisca-piscas", "Nom de la liste": "Nome da lista", "ou adresse IP": "ou endereço IP", "+ Calque": "+ Camada", "+ Liste": "+ Lista", "Accélérations sur les basses": "Acelerações nos graves", "Ambiance : calme ← → dynamique": "Clima: calmo ← → dinâmico", "Aucun effet dans cette sélection.": "Nenhum efeito nesta seleção.", "Aucune liste enregistrée.": "Nenhuma lista salva.", "Changements de couleurs sur les drops": "Mudanças de cor nos drops", "Choisis au moins un effet.": "Escolha pelo menos um efeito.", "Favoris musique": "Favoritos de música", "Mes favoris": "Meus favoritos", "Flashs généraux sur les basses": "Flashes gerais nos graves", "Luminosité du fond (0 = éteint)": "Brilho do fundo (0 = apagado)", "Luminosité sur les temps forts": "Brilho nas batidas fortes", "Marche arrière sur les gros drops": "Marcha à ré nos grandes drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movimento no tempo (solavancos a cada batida)", "Probabilité de scintillement": "Probabilidade de cintilação", "Ralentis sur les gros drops": "Câmera lenta nos grandes drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nada por enquanto. Em Efeitos, toque em «Salvar».", "Scintillements ajoutés": "Cintilações adicionadas", "Scintillements dans … des effets": "Cintilações em … dos efeitos", "Transition quand la liste reboucle": "Transição quando a lista recomeça", "Transitions : douces ← → vives": "Transições: suaves ← → vivas", "Vitesse des effets": "Velocidade dos efeitos", "DJ arrêté.": "DJ parado.", "en attente de musique (ambiance douce)": "aguardando música (clima suave)", "■ Arrêter le mode DJ": "■ Parar o modo DJ", "🤖 Lancer le mode DJ": "🤖 Iniciar o modo DJ", "★ Favori": "★ Favorito", "☆ Favori": "☆ Favorito", "★ Favoris": "★ Favoritos", "🎵 Ajouter aux favoris musique": "🎵 Adicionar aos favoritos de música", "🎵 Retirer des favoris musique": "🎵 Remover dos favoritos de música", "⭐ Mes favoris": "⭐ Meus favoritos", "🎵 Favoris musique": "🎵 Favoritos de música", "✓ Enregistré dans Mes effets": "✓ Salvo em Meus efeitos", "Programme arrêté sur le téléphone.": "O programa parou no telefone.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "O motor está parado. Feche e reabra o app.", "intense": "intensa", "calme": "calma", "Calme": "Calmo", "Dynamique": "Dinâmico", "Spectacle au hasard": "Show aleatório", "Ma liste": "Minha lista", "Ma spirale": "Minha espiral", "Aide": "Ajuda", "Langue": "Idioma", "Fermer": "Fechar", "Que fait cet effet ?": "O que este efeito faz?", "Appuie sur Chercher mes guirlandes.": "Toque em Procurar meus pisca-piscas.", "Aucune guirlande connectée.": "Nenhum pisca-pisca conectado.", "Recherche en cours (jusqu'à 20 secondes)...": "Procurando (até 20 segundos)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Nenhum pisca-pisca encontrado. Verifique o Wi-Fi.", "Connecte d'abord une guirlande.": "Conecte primeiro um pisca-pisca.", "Arc-en-ciel": "Arco-íris", "Vitesse": "Velocidade", "maximum": "máximo", "Fréquence des changements d'effet": "Frequência de troca de efeito", "En cours": "Tocando agora", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Dica: para manter a tela acesa durante a música, ative «Permanecer ativo» nas opções do desenvolvedor do Android (a tela fica acesa enquanto o telefone carrega) ou use um app da Play Store que mantenha a tela acesa. Mais detalhes na ajuda ❓.", "Plages horaires": "Horários", "Activer les plages horaires": "Ativar horários", "Luminosité de nuit": "Brilho noturno", "Jour": "Dia", "Nuit": "Noite", "Éteint": "Apagado", "+ Ajouter une plage": "+ Adicionar horário", "à": "às", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Dia: brilho normal. Noite: brilho reduzido. Apagado: a árvore fica escura. Fora de qualquer horário vale o modo dia. Os horários ligam e desligam a árvore sozinhos.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "O microfone liga sozinho com o modo DJ e desliga junto com ele.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Nos graves: flashes gerais e aceleração. Nos grandes drops: câmera lenta, marcha à ré, mudanças de cor e de efeito. A cintilação não depende dos graves: com 0 % nunca aparece; senão surgem rajadas de pontos chamativos aleatórios. Sem microfone, o DJ fica em clima suave.", "Neige qui s'accumule": "Neve que se acumula", "Sablier liquide": "Ampulheta líquida", "Sablier de sable": "Ampulheta de areia", "Tetris": "Tetris", "Nombre de filets": "Número de fios", "Épaisseur du filet": "Espessura do fio", "Taille du sablier": "Tamanho da ampulheta", "Épaisseur de la neige": "Espessura da neve", "Nombre de gouttes": "Número de gotas", "Largeur des ondulations": "Largura das ondulações", "Taille des ondulations": "Tamanho das ondulações", "Vague douce": "Onda suave", "Vers le centre": "Em direção ao centro", "Persiennes": "Persianas", "Rideau qui s'ouvre": "Cortina que se abre", "Cascade de colonnes": "Cascata de colunas", "Flash coloré": "Flash colorido", "Bandes alternées": "Faixas alternadas", "Anneau lumineux": "Anel luminoso", "Durée moyenne d'un effet": "Duração média de um efeito", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Dia: brilho normal. Noite: brilho reduzido. Fora das faixas, a árvore fica apagada. As faixas ligam e desligam a árvore sozinhas.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temas entre os quais o DJ escolhe (nenhum = todos os efeitos)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modo DJ: mantenha a tela do telefone ligada e o app aberto; senão a música deixa de ser ouvida e os pisca-piscas congelam. Leia a ajuda (botão ❓ Ajuda na árvore) ou o README para dicas.", "OK, lancer le mode DJ": "OK, iniciar o modo DJ", "Lire l'aide": "Ler a ajuda", "Télécommande": "Controle remoto", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Permitir controle de outro aparelho na mesma rede Wi-Fi", "Code à 4 chiffres": "Código de 4 dígitos", "Enregistrer le code": "Salvar código", "Adresse à ouvrir :": "Endereço para abrir:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "No outro aparelho (iPhone, tablet, computador), abra o endereço no navegador e digite o código. Este telefone precisa ficar ligado com o app aberto. Ative o controle remoto apenas em uma rede Wi-Fi de confiança.", "Version": "Versão", "Rechercher une mise à jour": "Procurar atualizações", "Vérification en cours…": "Verificando…", "Tu as la dernière version.": "Você tem a versão mais recente.", "Impossible de vérifier (pas de connexion ?).": "Não foi possível verificar (sem conexão?).", "Nouvelle version disponible :": "Nova versão disponível:", "Ouvrir la page de téléchargement": "Abrir a página de download", "secondes": "segundos", "Réduire": "Recolher", "Aperçu": "Prévia", "Douceur des scintillements": "Suavidade das cintilações", "Au hasard": "Aleatório", "Balayage": "Varredura", "Vague": "Onda", "Mélangées": "Misturadas", "L'une après l'autre": "Uma após a outra", "Liste de lecture": "Lista de reprodução", "Mode DJ": "Modo DJ", "Sans changement": "Sem alteração", "Cette plage empiète sur une autre plage.": "Esta faixa se sobrepõe a outra.", "Le début et la fin sont identiques.": "O início e o fim são iguais.", "Durée totale :": "Duração total:", "Code actuel :": "Código atual:", "Code enregistré": "Código salvo", "Effets et listes": "Efeitos e listas", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exporte seus efeitos e listas para um arquivo para guardá-los ou compartilhá-los, e importe-os em outro telefone.", "Exporter mes favoris": "Exportar meus favoritos", "Exporter la liste en cours": "Exportar a lista atual", "Exporter mes listes enregistrées": "Exportar minhas listas salvas", "Importer un fichier": "Importar um arquivo", "Import terminé.": "Importação concluída.", "Fichier non reconnu.": "Arquivo não reconhecido.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Criada por Claude, uma IA, a pedido de um humano teimoso que queria uma árvore que piscasse melhor que a dos vizinhos.", "Luminosité de l'effet": "Brilho do efeito", "Écoulement": "Fluxo", "Filet": "Fio", "Gouttes": "Gotas", "Épaisseur du filet ou des gouttes": "Espessura do fio ou tamanho das gotas", "Couleur fixe": "Cor fixa", "Fondu entre les couleurs": "Mistura entre as cores", "Respiration (0 = parfaitement fixe)": "Respiração (0 = totalmente fixo)", "Allumer automatiquement au démarrage": "Ligar automaticamente ao iniciar", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Ao abrir o app, a árvore se acende sozinha com o que tocava antes (lista ou modo DJ). Se os horários estiverem ativos, são eles que decidem.", "Sauvegarde complète": "Backup completo", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Um único arquivo com seus efeitos, favoritos, listas, horários, ajustes do DJ e cordões de luzes, para trocar de celular ou recuperar tudo após reinstalar. O código do controle remoto não está incluído.", "Sauvegarder tout": "Salvar tudo", "Restaurer une sauvegarde": "Restaurar um backup", "Ça remplace tout : touche encore pour confirmer": "Isso substitui tudo: toque de novo para confirmar", "Sauvegarde restaurée.": "Backup restaurado.", "Fichier de sauvegarde non reconnu.": "Arquivo de backup não reconhecido.", "Générateur de GIF": "Gerador de GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crie um GIF animado para enviar ao app Twinkly.", "Ouvrir le générateur de GIF": "Abrir o gerador de GIF", "Lun": "Seg", "Mar": "Ter", "Mer": "Qua", "Jeu": "Qui", "Ven": "Sex", "Sam": "Sáb", "Dim": "Dom", "Dupliquer": "Duplicar", "Du centre vers les côtés": "Do centro para os lados", "Des côtés vers le centre": "Dos lados para o centro", "De haut en bas": "De cima para baixo", "De bas en haut": "De baixo para cima", "De gauche à droite": "Da esquerda para a direita", "De droite à gauche": "Da direita para a esquerda", "Ambiance rapide": "Ambiente rápido", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Toque em um ambiente: a árvore acende e a luz toca em ciclo por horas.", "Passer": "Pular", "Nouvel An": "Ano Novo", "Halloween": "Halloween", "Fête": "Festa", "Aléatoire": "Aleatório", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "O modo DJ ouve a música com o microfone do celular. Ajuste a sensibilidade:", "Bienvenue dans Sapin Studio": "Bem-vindo ao Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Estou procurando seus cordões de luzes na rede. Este celular deve estar no mesmo Wi-Fi que os cordões.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Atenção: os efeitos de luz (relâmpagos, estroboscópio, piscadas rápidas) podem incomodar pessoas sensíveis a luzes intermitentes ou com epilepsia fotossensível.", "J'ai compris, on commence": "Entendi, vamos começar", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Os efeitos da família Música reagem ao som: usam o microfone do celular. Permita o microfone quando pedir e deixe a tela ligada enquanto toca: se a tela apagar, o microfone para e esses efeitos deixam de se mexer.", "Journal de l'appli": "Registro do app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "As paradas inesperadas do app e as perdas de conexão com os cordões, para entender o que aconteceu.", "Exporter": "Exportar", "Vider": "Limpar", "Touche encore pour vider": "Toque de novo para limpar", "Aucun événement pour l'instant.": "Nenhum evento por enquanto.", "Rechercher automatiquement les mises à jour": "Procurar atualizações automaticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Ao iniciar, no máximo uma vez por dia, o app lê no GitHub o número da versão mais recente. Nada seu é enviado. É a única conexão do app com a internet.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Ao iniciar, no máximo uma vez por dia, o app lê no GitHub o número da versão mais recente. Nada seu é enviado. Você pode desmarcar aqui ou depois na aba Cordões.", "Télécharger": "Baixar", "Eau qui remplit": "Água que enche", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Os horários têm prioridade: o ambiente toca durante um intervalo e para no fim.", "Images par seconde envoyées": "Quadros por segundo enviados", "Connexion": "Conexão", "Automatismes": "Automações", "Sauvegardes": "Backups", "Outils et version": "Ferramentas e versão", "Scintillements dans": "Cintilações em", "des effets": "dos efeitos", "Luminosité globale": "Brilho global", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "O brilho noturno só vale com os horários (modo Noite).", "Tester la fluidité (10 s)": "Testar a fluidez (10 s)", "Largeur des comètes": "Largura dos cometas", "Largeur de l'ondulation": "Largura da ondulação", "Taille de l'explosion": "Tamanho da explosão", "Spéciaux": "Especiais", "auto": "auto", "Mesure approximative.": "Medição aproximada.", "Allume d'abord le sapin, puis relance le test.": "Acenda a árvore primeiro e repita o teste.", "Mesure en cours :": "Medindo:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Tanto o telefone quanto a rede apresentam travadas.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "O problema parece vir do telefone: ele envia os quadros de forma irregular.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "O problema parece vir da rede: as guirlandas respondem mal ou devagar.", "Tout va bien : l'envoi est régulier.": "Tudo certo: o envio está regular.", "Plus longue pause :": "Maior pausa:", "cadence :": "taxa:", "images par seconde (objectif": "quadros por segundo (meta", "réponse des guirlandes :": "resposta das guirlandas:", "aucune": "nenhuma", "erreurs réseau :": "erros de rede:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 por padrão, o que as guirlandas costumam anunciar. Mais alto quase não ajuda e o telefone trabalha mais; mais baixo, os movimentos rápidos ficam menos fluidos. Se a árvore travar, teste vários valores.", "Compte à rebours automatique le 31 décembre": "Contagem regressiva automática em 31 de dezembro", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Em 31 de dezembro às 23:59:50, a árvore mostra 10, 9, 8… e termina com os fogos de artifício à meia-noite em ponto, mesmo que estivesse apagada. Depois volta ao que fazia. O app deve ficar aberto.", "Effet précédent": "Efeito anterior", "Effet suivant": "Próximo efeito", "Éteindre dans": "Desligar em", "Lancer": "Iniciar", "Annuler": "Cancelar", "Extinction dans": "Desligamento em", "Télécommande avec cette application": "Usar este app como controle remoto", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Marque no telefone que serve de controle, não no que comanda a árvore. O app deixa de iniciar o motor: abre o controle remoto do outro telefone (endereço e código aparecem no bloco Controle remoto dele), e os botões da notificação comandam esse mesmo telefone.", "Adresse, ex. http://192.168.1.20:8170": "Endereço, ex. http://192.168.1.20:8170", "Utiliser": "Usar", "Disponible seulement dans l'appli Android.": "Disponível apenas no app Android.", "Écris l'adresse et le code à 4 chiffres.": "Digite o endereço e o código de 4 dígitos.", "Du centre vers le haut et le bas": "Do centro para cima e para baixo", "Du haut et du bas vers le centre": "De cima e de baixo para o centro"}, "en": {"Bandes de couleurs": "Color bands", "Spirale": "Spiral", "Phare tournant": "Rotating beacon", "Anneaux du centre": "Center rings", "Vague qui remplit": "Filling wave", "Grosse vague": "Big wave", "Dégradé qui défile": "Scrolling gradient", "Respiration": "Breathing", "Rideau de scène": "Stage curtain", "Guirlandes empilées": "Stacked garlands", "Plasma": "Plasma", "Scintillements": "Twinkles", "Cascade scintillante": "Sparkling cascade", "Neige": "Snow", "Congère de neige": "Snowdrift", "Illumination du sapin": "Tree lighting", "Bougies": "Candles", "Feu": "Fire", "Feux d'artifice": "Fireworks", "Compte à rebours": "Countdown", "Poussière de fée": "Fairy dust", "Lucioles": "Fireflies", "Tornade enchantée": "Enchanted tornado", "Double hélice": "Double helix", "Comètes magiques": "Magic comets", "Papillon": "Butterfly", "Vitrail": "Stained glass", "Lampe à lave": "Lava lamp", "Onde de choc": "Shockwave", "Aurore boréale": "Northern lights", "Galaxie": "Galaxy", "Kaléidoscope": "Kaleidoscope", "Éclairs": "Lightning", "Pluie de météores": "Meteor shower", "Bulle voyageuse": "Traveling bubble", "Bulles qui éclatent": "Popping bubbles", "Cœurs qui montent": "Rising hearts", "Cœur battant": "Beating heart", "Citrouilles": "Pumpkins", "Chauves-souris": "Bats", "Fantômes": "Ghosts", "Feuilles d'automne": "Autumn leaves", "Confettis": "Confetti", "Ballons": "Balloons", "Gâteau d'anniversaire": "Birthday cake", "Fusées de fête": "Party rockets", "Boule disco": "Disco ball", "Égaliseur": "Equalizer", "Ola du stade": "Stadium wave", "Océan": "Ocean", "Fleurs qui éclosent": "Blooming flowers", "Sucre d'orge": "Candy cane", "Cadeaux": "Presents", "Lames tournantes": "Spinning blades", "Gyroscope fou": "Crazy gyroscope", "Damier 3D": "3D checkerboard", "Culbuto": "Tumbler", "Balles rebondissantes": "Bouncing balls", "Tremblement de terre": "Earthquake", "Machine à laver": "Washing machine", "Big bang": "Big bang", "Trou noir": "Black hole", "Glitch": "Glitch", "Ascenseurs fous": "Crazy elevators", "Gelée tremblotante": "Wobbly jelly", "Laser éventail": "Laser fan", "Laser balayage": "Laser sweep", "Lasers croisés": "Crossed lasers", "Laser show": "Laser show", "Pluie de lasers": "Laser rain", "Projecteurs": "Spotlights", "Basses": "Bass", "Bandes en sens inverse": "Opposite-way bands", "Spirales contraires": "Counter spirals", "Petits serpents": "Little snakes", "Pluie numérique": "Digital rain", "Ping-pong de lumière": "Light ping-pong", "Boule à facettes": "Mirror ball", "Stroboscope": "Strobe", "Tunnel de lumière": "Light tunnel", "Spectre musical": "Music spectrum", "Pulsations": "Pulses", "Flash au rythme": "Beat flash", "Niveau de volume": "Volume meter", "Formes": "Shapes", "Noël": "Christmas", "Magie": "Magic", "Fêtes & saisons": "Parties & seasons", "Déjantés 3D": "Crazy 3D", "Boîte de nuit": "Nightclub", "Musique": "Music", "Bas vers haut": "Bottom to top", "Haut vers bas": "Top to bottom", "Gauche vers droite": "Left to right", "Droite vers gauche": "Right to left", "Arrière vers avant": "Back to front", "Avant vers arrière": "Front to back", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Center outward", "Autour du sapin": "Around the tree", "Fondu": "Fade", "Balayage vers le haut": "Sweep up", "Balayage vers le bas": "Sweep down", "Balayage gauche-droite": "Sweep left-right", "Balayage arrière-avant": "Sweep back-front", "Spirale magique": "Magic spiral", "Depuis le centre": "From the center", "Étincelles magiques": "Magic sparks", "Passage par le noir": "Through black", "Éclair blanc": "White flash", "Pixels aléatoires": "Random pixels", "Aucune": "None", "En bas": "Bottom", "Au centre": "Center", "En haut": "Top", "À gauche": "Left", "À droite": "Right", "En bas et en haut": "Bottom and top", "Les deux coins du bas": "Both bottom corners", "Ajouter la lumière": "Add the light", "Poser par-dessus": "Lay on top", "Luminosité au rythme": "Brightness follows the beat", "Vitesse selon le volume": "Speed follows the volume", "Luminosité et vitesse": "Brightness and speed", "Anneaux à chaque temps fort": "Rings on every beat", "Calme la torsion": "Calm the twist", "Densité des boules": "Ball density", "Douceur du bord": "Edge softness", "Durée de chaque éclair": "Length of each flash", "Envergure": "Wingspan", "Faisceaux par source": "Beams per source", "Fondu entre les bandes": "Fade between bands", "Force des secousses": "Shake strength", "Hauteur de la lumière": "Light height", "Hauteur des colonnes": "Column height", "Hauteur des flammes": "Flame height", "Hauteur du rideau": "Curtain height", "Hauteur maximale": "Maximum height", "Largeur de la ola": "Wave width", "Largeur de la vague": "Wave width", "Largeur des anneaux (100 = collés)": "Ring width (100 = touching)", "Largeur des bandes (100 = collées)": "Band width (100 = touching)", "Largeur des bras": "Arm width", "Largeur des couleurs": "Color width", "Largeur des faisceaux": "Beam width", "Largeur des faisceaux (100 = collés)": "Beam width (100 = touching)", "Largeur des flammes": "Flame width", "Largeur des pixels": "Pixel width", "Largeurs qui changent au hasard": "Widths that change randomly", "Longueur de la cascade": "Cascade length", "Longueur de la traîne": "Trail length", "Longueur de la traînée": "Trail length", "Longueur des serpents": "Snake length", "Longueur des traits": "Streak length", "Longueur des traînées": "Trail length", "Nombre d'anneaux": "Number of rings", "Nombre d'explosions": "Number of explosions", "Nombre d'étages": "Number of levels", "Nombre de balles": "Number of balls", "Nombre de ballons": "Number of balloons", "Nombre de bandes": "Number of bands", "Nombre de bougies": "Number of candles", "Nombre de branches": "Number of branches", "Nombre de bras": "Number of arms", "Nombre de bulles": "Number of bubbles", "Nombre de cadeaux": "Number of presents", "Nombre de cercles": "Number of circles", "Nombre de chauves-souris": "Number of bats", "Nombre de citrouilles": "Number of pumpkins", "Nombre de colonnes": "Number of columns", "Nombre de comètes": "Number of comets", "Nombre de couleurs en rond": "Number of colors in the circle", "Nombre de couloirs": "Number of lanes", "Nombre de cœurs": "Number of hearts", "Nombre de disques": "Number of discs", "Nombre de faisceaux": "Number of beams", "Nombre de fantômes": "Number of ghosts", "Nombre de feuilles": "Number of leaves", "Nombre de fleurs": "Number of flowers", "Nombre de flocons": "Number of flakes", "Nombre de fusées": "Number of rockets", "Nombre de fées": "Number of fairies", "Nombre de lames": "Number of blades", "Nombre de lucioles": "Number of fireflies", "Nombre de morceaux": "Number of pieces", "Nombre de météores": "Number of meteors", "Nombre de projecteurs": "Number of spotlights", "Nombre de quartiers": "Number of segments", "Nombre de serpents": "Number of snakes", "Nombre de torsades": "Number of twists", "Nombre de tours": "Number of turns", "Nombre de tranches": "Number of slices", "Part de facettes allumées": "Share of lit facets", "Profondeur (100 = jusqu'au noir)": "Depth (100 = down to black)", "Quantité d'éclats": "Amount of sparks", "Quantité d'étoiles": "Amount of stars", "Quantité de confettis": "Amount of confetti", "Quantité de traits": "Amount of streaks", "Rythme des éclairs": "Flash rate", "Scintillement des boules": "Ball twinkle", "Taille de la bulle": "Bubble size", "Taille de la galaxie": "Galaxy size", "Taille des ailes": "Wing size", "Taille des balles": "Ball size", "Taille des ballons": "Balloon size", "Taille des boules": "Ball size", "Taille des bulles": "Bubble size", "Taille des cadeaux": "Present size", "Taille des cases": "Square size", "Taille des chiffres": "Digit size", "Taille des citrouilles": "Pumpkin size", "Taille des confettis": "Confetti size", "Taille des couches": "Layer size", "Taille des cœurs": "Heart size", "Taille des explosions": "Explosion size", "Taille des facettes": "Facet size", "Taille des fantômes": "Ghost size", "Taille des feuilles": "Leaf size", "Taille des flammes": "Flame size", "Taille des fleurs": "Flower size", "Taille des flocons": "Flake size", "Taille des gerbes": "Burst size", "Taille des lucioles": "Firefly size", "Taille des motifs": "Pattern size", "Taille des météores": "Meteor size", "Taille des points": "Dot size", "Taille des ronds": "Circle size", "Taille des taches": "Blob size", "Taille des vagues": "Wave size", "Taille des zones qui flashent": "Size of flashing areas", "Taille des étoiles": "Star size", "Taille du cœur": "Heart size", "Taille du gâteau": "Cake size", "Torsion": "Twist", "Écart des spirales": "Spiral spacing", "Écart entre les bandes": "Gap between bands", "Écart entre les tours": "Gap between turns", "Épaisseur de l'onde": "Wave thickness", "Épaisseur de l'éclair": "Lightning thickness", "Épaisseur des anneaux": "Ring thickness", "Épaisseur des brins": "Strand thickness", "Épaisseur des cercles": "Circle thickness", "Épaisseur des disques": "Disc thickness", "Épaisseur des joints noirs": "Black joint thickness", "Épaisseur des lames": "Blade thickness", "Épaisseur des ondes": "Wave thickness", "Allumer sur le sapin": "Turn on the tree", "● Allumé sur le sapin (toucher pour arrêter)": "● On the tree (tap to stop)", "Calques (effets superposés)": "Layers (stacked effects)", "Mélange": "Blend", "Retirer": "Remove", "Effet": "Effect", "Couleurs": "Colors", "Autre": "Other", "Supprimer": "Delete", "Supprimer cette couleur": "Delete this color", "Couleur sur mesure": "Custom color", "Plus ou moins de blanc": "More or less white", "Tout en arc-en-ciel": "Everything rainbow", "Réglages": "Settings", "🎲 Aléatoire pour cet effet": "🎲 Randomize this effect", "Point de départ": "Starting point", "Orientation": "Direction", "Fond (derrière l'effet)": "Background (behind the effect)", "Couleur des scintillements": "Sparkle color", "Garder cet effet": "Keep this effect", "⭐ Enregistrer": "⭐ Save", "Effets où le hasard pioche": "Effects the randomizer picks from", "Tous": "All", "Aucun": "None", "Choisir effet par effet": "Choose effect by effect", "Style": "Style", "Calques par effet": "Layers per effect", "🎲 Un effet au hasard": "🎲 One random effect", "⭐ Enregistrer l'effet affiché": "⭐ Save the displayed effect", "Créer un spectacle au hasard": "Create a random show", "Nombre d'effets": "Number of effects", "Durées automatiques": "Automatic durations", "Secondes par effet": "Seconds per effect", "Créer et lancer": "Create and play", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Replaces the current playlist. Durations vary around the chosen value.", "💾 Enregistrer ce spectacle": "💾 Save this show", "Mode DJ automatique": "Automatic DJ mode", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Groups the DJ picks from (none = all effects):", "Le sapin écoute la musique": "The tree listens to the music", "🎤 Écouter la musique": "🎤 Listen to the music", "■ Arrêter l’écoute": "■ Stop listening", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "The phone listens with its microphone: put it near the speaker. Keep this page open and the screen on. Effects of the \"Music\" family follow the beat; without a microphone they play a demo beat.", "Sensibilité": "Sensitivity", "Tous les effets": "All effects", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "\"All effects\": the light and/or speed of any effect follows the music.", "Mes effets enregistrés": "My saved effects", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favorites: general effects · 🎵 Music favorites: effects reserved for music moods. Both selections are available in Random and in DJ mode.", "⏮ Précédent": "⏮ Previous", "▶ Lancer": "▶ Play", "Suivant ⏭": "Next ⏭", "En boucle": "Loop", "Stop": "Stop", "💾 Enregistrer l'effet en cours": "💾 Save the current effect", "Durée (secondes)": "Duration (seconds)", "Ajouter l'effet en cours": "Add the current effect", "Même durée pour tous": "Same duration for all", "Appliquer": "Apply", "🔀 Mélanger la liste": "🔀 Shuffle the list", "🎲 Transitions au hasard": "🎲 Random transitions", "💾 Enregistrer la liste": "💾 Save the list", "Mes listes enregistrées": "My saved lists", "Les effets de la liste": "Effects in the list", "Chercher mes guirlandes": "Search for my garlands", "Ajouter": "Add", "Luminosité": "Brightness", "Inverser haut et bas": "Flip top and bottom", "Inverser avant et arrière": "Flip front and back", "Diagnostic": "Diagnostics", "Effets": "Effects", "Hasard": "Random", "Mes effets": "My effects", "Liste": "List", "Guirlandes": "Garlands", "Nom de la liste": "List name", "ou adresse IP": "or IP address", "+ Calque": "+ Layer", "+ Liste": "+ List", "Accélérations sur les basses": "Speed-ups on the bass", "Ambiance : calme ← → dynamique": "Mood: calm ← → lively", "Aucun effet dans cette sélection.": "No effect in this selection.", "Aucune liste enregistrée.": "No saved list.", "Changements de couleurs sur les drops": "Color changes on drops", "Choisis au moins un effet.": "Pick at least one effect.", "Favoris musique": "Music favorites", "Mes favoris": "My favorites", "Flashs généraux sur les basses": "General flashes on the bass", "Luminosité du fond (0 = éteint)": "Background brightness (0 = off)", "Luminosité sur les temps forts": "Brightness on strong beats", "Marche arrière sur les gros drops": "Reverse on big drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movement to the tempo (jerks on every beat)", "Probabilité de scintillement": "Sparkle probability", "Ralentis sur les gros drops": "Slow-motion on big drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nothing yet. In Effects, tap \"Save\".", "Scintillements ajoutés": "Added sparkles", "Scintillements dans … des effets": "Sparkles in … of the effects", "Transition quand la liste reboucle": "Transition when the list loops", "Transitions : douces ← → vives": "Transitions: soft ← → sharp", "Vitesse des effets": "Effect speed", "DJ arrêté.": "DJ stopped.", "en attente de musique (ambiance douce)": "waiting for music (soft mood)", "■ Arrêter le mode DJ": "■ Stop DJ mode", "🤖 Lancer le mode DJ": "🤖 Start DJ mode", "★ Favori": "★ Favorite", "☆ Favori": "☆ Favorite", "★ Favoris": "★ Favorites", "🎵 Ajouter aux favoris musique": "🎵 Add to music favorites", "🎵 Retirer des favoris musique": "🎵 Remove from music favorites", "⭐ Mes favoris": "⭐ My favorites", "🎵 Favoris musique": "🎵 Music favorites", "✓ Enregistré dans Mes effets": "✓ Saved in My effects", "Programme arrêté sur le téléphone.": "The program stopped on the phone.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "The engine is stopped. Close and reopen the app.", "intense": "intense", "calme": "calm", "Calme": "Calm", "Dynamique": "Lively", "Spectacle au hasard": "Random show", "Ma liste": "My list", "Ma spirale": "My spiral", "Aide": "Help", "Langue": "Language", "Fermer": "Close", "Que fait cet effet ?": "What does this effect do?", "Appuie sur Chercher mes guirlandes.": "Tap Search for my garlands.", "Aucune guirlande connectée.": "No garland connected.", "Recherche en cours (jusqu'à 20 secondes)...": "Searching (up to 20 seconds)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "No garland found. Check the Wi-Fi.", "Connecte d'abord une guirlande.": "Connect a garland first.", "Réglages importés.": "Settings imported.", "Fréquence des changements d'effet": "How often effects change", "Vitesse": "Speed", "Arc-en-ciel": "Rainbow", "maximum": "maximum", "En cours": "Now playing", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Tip: to keep the screen on during music, turn on “Stay awake” in Android's developer options (the screen stays on while the phone is charging), or use a Play Store app that keeps the screen on. More details in the help ❓.", "Plages horaires": "Schedule", "Activer les plages horaires": "Enable schedule", "Luminosité de nuit": "Night brightness", "Jour": "Day", "Nuit": "Night", "Éteint": "Off", "+ Ajouter une plage": "+ Add a slot", "à": "to", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Day: normal brightness. Night: reduced brightness. Off: the tree stays dark. Outside any slot, day mode applies. Slots turn the tree on and off by themselves.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "The microphone starts automatically with DJ mode and stops with it.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "On the bass: general flashes and speed-ups. On big drops: slow-motion, reverse, color and effect changes. Sparkles do not depend on the bass: at 0% there are none, otherwise bursts of flashy dots appear at random. Without a microphone, the DJ stays in a soft mood.", "Neige qui s'accumule": "Piling snow", "Sablier liquide": "Liquid hourglass", "Sablier de sable": "Sand hourglass", "Tetris": "Tetris", "Nombre de filets": "Number of streams", "Épaisseur du filet": "Stream thickness", "Taille du sablier": "Hourglass size", "Épaisseur de la neige": "Snow thickness", "Nombre de gouttes": "Number of drops", "Largeur des ondulations": "Ripple width", "Taille des ondulations": "Ripple size", "Vague douce": "Soft wave", "Vers le centre": "Toward the center", "Persiennes": "Blinds", "Rideau qui s'ouvre": "Opening curtain", "Cascade de colonnes": "Column cascade", "Flash coloré": "Color flash", "Bandes alternées": "Alternating bands", "Anneau lumineux": "Glowing ring", "Durée moyenne d'un effet": "Average effect duration", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Day: normal brightness. Night: reduced brightness. Outside the slots, the tree is off. The slots turn the tree on and off by themselves.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Groups the DJ picks from (none = all effects)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "DJ mode: keep the phone screen on and the app open, otherwise the music is no longer heard and the lights freeze. Read the help (❓ Help button on the tree) or the README for tips.", "OK, lancer le mode DJ": "OK, start DJ mode", "Lire l'aide": "Read the help", "Télécommande": "Remote control", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Allow control from another device on the same Wi-Fi", "Code à 4 chiffres": "4-digit code", "Enregistrer le code": "Save code", "Adresse à ouvrir :": "Address to open:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "On the other device (iPhone, tablet, computer), open the address in the browser and type the code. This phone must stay on with the app open. Only turn on remote control on a Wi-Fi you trust.", "Version": "Version", "Rechercher une mise à jour": "Check for updates", "Vérification en cours…": "Checking…", "Tu as la dernière version.": "You have the latest version.", "Impossible de vérifier (pas de connexion ?).": "Could not check (no connection?).", "Nouvelle version disponible :": "New version available:", "Ouvrir la page de téléchargement": "Open the download page", "secondes": "seconds", "Réduire": "Collapse", "Aperçu": "Preview", "Douceur des scintillements": "Sparkle softness", "Au hasard": "Random", "Balayage": "Sweep", "Vague": "Wave", "Mélangées": "Mixed", "L'une après l'autre": "One after another", "Liste de lecture": "Playlist", "Mode DJ": "DJ mode", "Sans changement": "No change", "Cette plage empiète sur une autre plage.": "This slot overlaps another slot.", "Le début et la fin sont identiques.": "Start and end are the same.", "Durée totale :": "Total duration:", "Code actuel :": "Current code:", "Code enregistré": "Code saved", "Effets et listes": "Effects and lists", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Export your effects and lists to a file to back them up or share them, and import them on another phone.", "Exporter mes favoris": "Export my favorites", "Exporter la liste en cours": "Export the current list", "Exporter mes listes enregistrées": "Export my saved lists", "Importer un fichier": "Import a file", "Import terminé.": "Import done.", "Fichier non reconnu.": "File not recognized.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Designed by Claude, an AI, at the request of a stubborn human who wanted a tree that blinks better than the neighbors'.", "Luminosité de l'effet": "Effect brightness", "Écoulement": "Flow", "Filet": "Stream", "Gouttes": "Drops", "Épaisseur du filet ou des gouttes": "Stream thickness or drop size", "Couleur fixe": "Solid color", "Fondu entre les couleurs": "Blend between colors", "Respiration (0 = parfaitement fixe)": "Breathing (0 = perfectly still)", "Allumer automatiquement au démarrage": "Turn on automatically at startup", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "When the app starts, the tree turns back on by itself with what was playing before (list or DJ mode). If the schedule is on, it decides instead.", "Sauvegarde complète": "Full backup", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "One single file with your effects, favorites, lists, schedule, DJ settings and garlands, to switch phones or get everything back after a reinstall. The remote control code is not included.", "Sauvegarder tout": "Back up everything", "Restaurer une sauvegarde": "Restore a backup", "Ça remplace tout : touche encore pour confirmer": "This replaces everything: tap again to confirm", "Sauvegarde restaurée.": "Backup restored.", "Fichier de sauvegarde non reconnu.": "Backup file not recognized.", "Générateur de GIF": "GIF generator", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Create an animated GIF to send to the Twinkly app.", "Ouvrir le générateur de GIF": "Open the GIF generator", "Lun": "Mon", "Mar": "Tue", "Mer": "Wed", "Jeu": "Thu", "Ven": "Fri", "Sam": "Sat", "Dim": "Sun", "Dupliquer": "Duplicate", "Du centre vers les côtés": "From the center outwards", "Des côtés vers le centre": "From the sides to the center", "De haut en bas": "Top to bottom", "De bas en haut": "Bottom to top", "De gauche à droite": "Left to right", "De droite à gauche": "Right to left", "Ambiance rapide": "Quick mood", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tap a mood: the tree turns on and the lights play in a loop for hours.", "Passer": "Skip", "Nouvel An": "New Year", "Halloween": "Halloween", "Fête": "Party", "Aléatoire": "Random", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "DJ mode listens to the music with the phone's microphone. Set the sensitivity:", "Bienvenue dans Sapin Studio": "Welcome to Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "I'm looking for your garlands on the network. This phone must be connected to the same Wi-Fi as the garlands.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Warning: light effects (lightning, strobe, fast blinking) can affect people who are sensitive to flashing lights or prone to photosensitive epilepsy.", "J'ai compris, on commence": "Understood, let's start", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Effects in the Music family react to sound: they use the phone's microphone. Allow the microphone when asked, and keep the phone screen on while it plays: if the screen turns off, the microphone stops and these effects stop moving.", "Journal de l'appli": "App log", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Unexpected stops of the app and lost connections with the garlands, to understand what happened.", "Exporter": "Export", "Vider": "Clear", "Touche encore pour vider": "Tap again to clear", "Aucun événement pour l'instant.": "No events yet.", "Rechercher automatiquement les mises à jour": "Check for updates automatically", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "At launch, at most once a day, the app reads the latest version number on GitHub. Nothing about you is sent. This is the app's only internet connection.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "At launch, at most once a day, the app reads the latest version number on GitHub. Nothing about you is sent. You can untick it here or later in the Garlands tab.", "Télécharger": "Download", "Eau qui remplit": "Filling water", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Schedules take priority: the mood plays during a slot and stops when it ends.", "Images par seconde envoyées": "Frames per second sent", "Connexion": "Connection", "Automatismes": "Automation", "Sauvegardes": "Backups", "Outils et version": "Tools and version", "Scintillements dans": "Twinkles in", "des effets": "of effects", "Luminosité globale": "Global brightness", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "Night brightness only applies with schedules (Night mode).", "Tester la fluidité (10 s)": "Test smoothness (10 s)", "Largeur des comètes": "Comet width", "Largeur de l'ondulation": "Ripple width", "Taille de l'explosion": "Explosion size", "Spéciaux": "Specials", "auto": "auto", "Mesure approximative.": "Approximate measurement.", "Allume d'abord le sapin, puis relance le test.": "Turn the tree on first, then run the test again.", "Mesure en cours :": "Measuring:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Both the phone and the network show hiccups.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "The problem seems to come from the phone: it sends frames irregularly.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "The problem seems to come from the network: the garlands answer badly or slowly.", "Tout va bien : l'envoi est régulier.": "All good: sending is steady.", "Plus longue pause :": "Longest pause:", "cadence :": "rate:", "images par seconde (objectif": "frames per second (target", "réponse des guirlandes :": "garland response:", "aucune": "none", "erreurs réseau :": "network errors:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 by default, which is what the garlands usually announce. Higher usually gains nothing and makes the phone work harder; lower makes fast movements less smooth. If the tree stutters, try several values.", "Compte à rebours automatique le 31 décembre": "Automatic countdown on December 31", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "On December 31 at 11:59:50 pm, the tree shows 10, 9, 8… and ends on the fireworks at exactly midnight, even if it was off. Then it goes back to what it was doing. The app must stay open.", "Effet précédent": "Previous effect", "Effet suivant": "Next effect", "Éteindre dans": "Turn off in", "Lancer": "Start", "Annuler": "Cancel", "Extinction dans": "Turning off in", "Télécommande avec cette application": "Use this app as a remote control", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Tick this on the phone that acts as the remote, not on the one driving the tree. The app no longer runs the engine: it opens the other phone's remote control (address and code are shown in that phone's Remote control block), and the notification buttons control that same phone.", "Adresse, ex. http://192.168.1.20:8170": "Address, e.g. http://192.168.1.20:8170", "Utiliser": "Use", "Disponible seulement dans l'appli Android.": "Only available in the Android app.", "Écris l'adresse et le code à 4 chiffres.": "Enter the address and the 4-digit code.", "Du centre vers le haut et le bas": "From the center to top and bottom", "Du haut et du bas vers le centre": "From top and bottom to the center"}, "it": {"Bandes de couleurs": "Fasce di colori", "Spirale": "Spirale", "Phare tournant": "Faro rotante", "Anneaux du centre": "Anelli dal centro", "Vague qui remplit": "Onda che riempie", "Grosse vague": "Grande onda", "Dégradé qui défile": "Sfumatura scorrevole", "Respiration": "Respiro", "Rideau de scène": "Sipario", "Guirlandes empilées": "Luci impilate", "Plasma": "Plasma", "Scintillements": "Scintillii", "Cascade scintillante": "Cascata scintillante", "Neige": "Neve", "Congère de neige": "Cumulo di neve", "Illumination du sapin": "Illuminazione dell'albero", "Bougies": "Candele", "Feu": "Fuoco", "Feux d'artifice": "Fuochi d'artificio", "Compte à rebours": "Conto alla rovescia", "Poussière de fée": "Polvere di fata", "Lucioles": "Lucciole", "Tornade enchantée": "Tornado incantato", "Double hélice": "Doppia elica", "Comètes magiques": "Comete magiche", "Papillon": "Farfalla", "Vitrail": "Vetrata", "Lampe à lave": "Lampada di lava", "Onde de choc": "Onda d'urto", "Aurore boréale": "Aurora boreale", "Galaxie": "Galassia", "Kaléidoscope": "Caleidoscopio", "Éclairs": "Fulmini", "Pluie de météores": "Pioggia di meteore", "Bulle voyageuse": "Bolla viaggiatrice", "Bulles qui éclatent": "Bolle che scoppiano", "Cœurs qui montent": "Cuori che salgono", "Cœur battant": "Cuore pulsante", "Citrouilles": "Zucche", "Chauves-souris": "Pipistrelli", "Fantômes": "Fantasmi", "Feuilles d'automne": "Foglie d'autunno", "Confettis": "Coriandoli", "Ballons": "Palloncini", "Gâteau d'anniversaire": "Torta di compleanno", "Fusées de fête": "Razzi di festa", "Boule disco": "Palla da discoteca", "Égaliseur": "Equalizzatore", "Ola du stade": "Ola da stadio", "Océan": "Oceano", "Fleurs qui éclosent": "Fiori che sbocciano", "Sucre d'orge": "Bastoncino di zucchero", "Cadeaux": "Regali", "Lames tournantes": "Lame rotanti", "Gyroscope fou": "Giroscopio impazzito", "Damier 3D": "Scacchiera 3D", "Culbuto": "Re-bello", "Balles rebondissantes": "Palline che rimbalzano", "Tremblement de terre": "Terremoto", "Machine à laver": "Lavatrice", "Big bang": "Big bang", "Trou noir": "Buco nero", "Glitch": "Glitch", "Ascenseurs fous": "Ascensori impazziti", "Gelée tremblotante": "Gelatina tremolante", "Laser éventail": "Laser a ventaglio", "Laser balayage": "Laser a scansione", "Lasers croisés": "Laser incrociati", "Laser show": "Spettacolo laser", "Pluie de lasers": "Pioggia di laser", "Projecteurs": "Fari", "Basses": "Bassi", "Bandes en sens inverse": "Fasce in senso opposto", "Spirales contraires": "Spirali opposte", "Petits serpents": "Serpentelli", "Pluie numérique": "Pioggia digitale", "Ping-pong de lumière": "Ping-pong di luce", "Boule à facettes": "Palla a specchi", "Stroboscope": "Stroboscopio", "Tunnel de lumière": "Tunnel di luce", "Spectre musical": "Spettro musicale", "Pulsations": "Pulsazioni", "Flash au rythme": "Flash a tempo", "Niveau de volume": "Livello del volume", "Formes": "Forme", "Noël": "Natale", "Magie": "Magia", "Fêtes & saisons": "Feste e stagioni", "Déjantés 3D": "Folli 3D", "Boîte de nuit": "Discoteca", "Musique": "Musica", "Bas vers haut": "Dal basso verso l'alto", "Haut vers bas": "Dall'alto verso il basso", "Gauche vers droite": "Da sinistra a destra", "Droite vers gauche": "Da destra a sinistra", "Arrière vers avant": "Da dietro in avanti", "Avant vers arrière": "Da davanti all'indietro", "Diagonale": "Diagonale", "Du centre vers l'extérieur": "Dal centro verso l'esterno", "Autour du sapin": "Intorno all'albero", "Fondu": "Dissolvenza", "Balayage vers le haut": "Scansione verso l'alto", "Balayage vers le bas": "Scansione verso il basso", "Balayage gauche-droite": "Scansione sinistra-destra", "Balayage arrière-avant": "Scansione dietro-davanti", "Spirale magique": "Spirale magica", "Depuis le centre": "Dal centro", "Étincelles magiques": "Scintille magiche", "Passage par le noir": "Passaggio per il nero", "Éclair blanc": "Lampo bianco", "Pixels aléatoires": "Pixel casuali", "Aucune": "Nessuna", "En bas": "In basso", "Au centre": "Al centro", "En haut": "In alto", "À gauche": "A sinistra", "À droite": "A destra", "En bas et en haut": "In basso e in alto", "Les deux coins du bas": "I due angoli in basso", "Ajouter la lumière": "Somma la luce", "Poser par-dessus": "Sovrapponi", "Luminosité au rythme": "Luminosità a tempo", "Vitesse selon le volume": "Velocità secondo il volume", "Luminosité et vitesse": "Luminosità e velocità", "Anneaux à chaque temps fort": "Anelli a ogni battuta forte", "Calme la torsion": "Calma la torsione", "Densité des boules": "Densità delle sfere", "Douceur du bord": "Morbidezza del bordo", "Durée de chaque éclair": "Durata di ogni fulmine", "Envergure": "Apertura", "Faisceaux par source": "Fasci per sorgente", "Fondu entre les bandes": "Dissolvenza tra le fasce", "Force des secousses": "Forza delle scosse", "Hauteur de la lumière": "Altezza della luce", "Hauteur des colonnes": "Altezza delle colonne", "Hauteur des flammes": "Altezza delle fiamme", "Hauteur du rideau": "Altezza del sipario", "Hauteur maximale": "Altezza massima", "Largeur de la ola": "Larghezza dell'ola", "Largeur de la vague": "Larghezza dell'onda", "Largeur des anneaux (100 = collés)": "Larghezza degli anelli (100 = affiancati)", "Largeur des bandes (100 = collées)": "Larghezza delle fasce (100 = affiancate)", "Largeur des bras": "Larghezza dei bracci", "Largeur des couleurs": "Larghezza dei colori", "Largeur des faisceaux": "Larghezza dei fasci", "Largeur des faisceaux (100 = collés)": "Larghezza dei fasci (100 = affiancati)", "Largeur des flammes": "Larghezza delle fiamme", "Largeur des pixels": "Larghezza dei pixel", "Largeurs qui changent au hasard": "Larghezze che cambiano a caso", "Longueur de la cascade": "Lunghezza della cascata", "Longueur de la traîne": "Lunghezza della scia", "Longueur de la traînée": "Lunghezza della scia", "Longueur des serpents": "Lunghezza dei serpenti", "Longueur des traits": "Lunghezza dei tratti", "Longueur des traînées": "Lunghezza delle scie", "Nombre d'anneaux": "Numero di anelli", "Nombre d'explosions": "Numero di esplosioni", "Nombre d'étages": "Numero di piani", "Nombre de balles": "Numero di palline", "Nombre de ballons": "Numero di palloncini", "Nombre de bandes": "Numero di fasce", "Nombre de bougies": "Numero di candele", "Nombre de branches": "Numero di rami", "Nombre de bras": "Numero di bracci", "Nombre de bulles": "Numero di bolle", "Nombre de cadeaux": "Numero di regali", "Nombre de cercles": "Numero di cerchi", "Nombre de chauves-souris": "Numero di pipistrelli", "Nombre de citrouilles": "Numero di zucche", "Nombre de colonnes": "Numero di colonne", "Nombre de comètes": "Numero di comete", "Nombre de couleurs en rond": "Numero di colori in cerchio", "Nombre de couloirs": "Numero di corsie", "Nombre de cœurs": "Numero di cuori", "Nombre de disques": "Numero di dischi", "Nombre de faisceaux": "Numero di fasci", "Nombre de fantômes": "Numero di fantasmi", "Nombre de feuilles": "Numero di foglie", "Nombre de fleurs": "Numero di fiori", "Nombre de flocons": "Numero di fiocchi", "Nombre de fusées": "Numero di razzi", "Nombre de fées": "Numero di fate", "Nombre de lames": "Numero di lame", "Nombre de lucioles": "Numero di lucciole", "Nombre de morceaux": "Numero di pezzi", "Nombre de météores": "Numero di meteore", "Nombre de projecteurs": "Numero di fari", "Nombre de quartiers": "Numero di spicchi", "Nombre de serpents": "Numero di serpenti", "Nombre de torsades": "Numero di torsioni", "Nombre de tours": "Numero di giri", "Nombre de tranches": "Numero di fette", "Part de facettes allumées": "Quota di sfaccettature accese", "Profondeur (100 = jusqu'au noir)": "Profondità (100 = fino al nero)", "Quantité d'éclats": "Quantità di scintille", "Quantité d'étoiles": "Quantità di stelle", "Quantité de confettis": "Quantità di coriandoli", "Quantité de traits": "Quantità di tratti", "Rythme des éclairs": "Ritmo dei fulmini", "Scintillement des boules": "Scintillio delle sfere", "Taille de la bulle": "Dimensione della bolla", "Taille de la galaxie": "Dimensione della galassia", "Taille des ailes": "Dimensione delle ali", "Taille des balles": "Dimensione delle palline", "Taille des ballons": "Dimensione dei palloncini", "Taille des boules": "Dimensione delle sfere", "Taille des bulles": "Dimensione delle bolle", "Taille des cadeaux": "Dimensione dei regali", "Taille des cases": "Dimensione delle caselle", "Taille des chiffres": "Dimensione delle cifre", "Taille des citrouilles": "Dimensione delle zucche", "Taille des confettis": "Dimensione dei coriandoli", "Taille des couches": "Dimensione degli strati", "Taille des cœurs": "Dimensione dei cuori", "Taille des explosions": "Dimensione delle esplosioni", "Taille des facettes": "Dimensione delle sfaccettature", "Taille des fantômes": "Dimensione dei fantasmi", "Taille des feuilles": "Dimensione delle foglie", "Taille des flammes": "Dimensione delle fiamme", "Taille des fleurs": "Dimensione dei fiori", "Taille des flocons": "Dimensione dei fiocchi", "Taille des gerbes": "Dimensione dei getti", "Taille des lucioles": "Dimensione delle lucciole", "Taille des motifs": "Dimensione dei motivi", "Taille des météores": "Dimensione delle meteore", "Taille des points": "Dimensione dei punti", "Taille des ronds": "Dimensione dei cerchietti", "Taille des taches": "Dimensione delle macchie", "Taille des vagues": "Dimensione delle onde", "Taille des zones qui flashent": "Dimensione delle zone che lampeggiano", "Taille des étoiles": "Dimensione delle stelle", "Taille du cœur": "Dimensione del cuore", "Taille du gâteau": "Dimensione della torta", "Torsion": "Torsione", "Écart des spirales": "Distanza delle spirali", "Écart entre les bandes": "Distanza tra le fasce", "Écart entre les tours": "Distanza tra i giri", "Épaisseur de l'onde": "Spessore dell'onda", "Épaisseur de l'éclair": "Spessore del fulmine", "Épaisseur des anneaux": "Spessore degli anelli", "Épaisseur des brins": "Spessore dei fili", "Épaisseur des cercles": "Spessore dei cerchi", "Épaisseur des disques": "Spessore dei dischi", "Épaisseur des joints noirs": "Spessore delle fughe nere", "Épaisseur des lames": "Spessore delle lame", "Épaisseur des ondes": "Spessore delle onde", "Allumer sur le sapin": "Accendi sull'albero", "● Allumé sur le sapin (toucher pour arrêter)": "● Acceso sull'albero (tocca per fermare)", "Calques (effets superposés)": "Livelli (effetti sovrapposti)", "Mélange": "Mescolanza", "Retirer": "Rimuovi", "Effet": "Effetto", "Couleurs": "Colori", "Autre": "Altro", "Supprimer": "Elimina", "Supprimer cette couleur": "Elimina questo colore", "Couleur sur mesure": "Colore personalizzato", "Plus ou moins de blanc": "Più o meno bianco", "Tout en arc-en-ciel": "Tutto arcobaleno", "Réglages": "Impostazioni", "🎲 Aléatoire pour cet effet": "🎲 Casuale per questo effetto", "Point de départ": "Punto di partenza", "Orientation": "Orientamento", "Fond (derrière l'effet)": "Sfondo (dietro l'effetto)", "Couleur des scintillements": "Colore delle scintille", "Garder cet effet": "Tieni questo effetto", "⭐ Enregistrer": "⭐ Salva", "Effets où le hasard pioche": "Effetti tra cui sceglie il caso", "Tous": "Tutti", "Aucun": "Nessuno", "Choisir effet par effet": "Scegli effetto per effetto", "Style": "Stile", "Calques par effet": "Livelli per effetto", "🎲 Un effet au hasard": "🎲 Un effetto a caso", "⭐ Enregistrer l'effet affiché": "⭐ Salva l'effetto mostrato", "Créer un spectacle au hasard": "Crea uno spettacolo a caso", "Nombre d'effets": "Numero di effetti", "Durées automatiques": "Durate automatiche", "Secondes par effet": "Secondi per effetto", "Créer et lancer": "Crea e avvia", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Sostituisce la playlist attuale. Con i temi, la durata di ogni effetto varia attorno al valore scelto.", "💾 Enregistrer ce spectacle": "💾 Salva questo spettacolo", "Mode DJ automatique": "Modalità DJ automatica", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temi tra cui sceglie il DJ (nessuno = tutti gli effetti):", "Le sapin écoute la musique": "L'albero ascolta la musica", "🎤 Écouter la musique": "🎤 Ascolta la musica", "■ Arrêter l’écoute": "■ Interrompi l'ascolto", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "Il telefono ascolta con il microfono: mettilo vicino alla cassa. Tieni aperta questa pagina e lo schermo acceso. Gli effetti della famiglia «Musica» seguono il ritmo; senza microfono suonano un ritmo di esempio.", "Sensibilité": "Sensibilità", "Tous les effets": "Tutti gli effetti", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Tutti gli effetti»: la luce e/o la velocità di qualsiasi effetto segue la musica.", "Mes effets enregistrés": "I miei effetti salvati", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Preferiti: effetti generali · 🎵 Preferiti musica: effetti riservati alle atmosfere musicali. Entrambe le selezioni sono disponibili in Caso e nella modalità DJ.", "⏮ Précédent": "⏮ Precedente", "▶ Lancer": "▶ Avvia", "Suivant ⏭": "Successivo ⏭", "En boucle": "In ripetizione", "Stop": "Stop", "💾 Enregistrer l'effet en cours": "💾 Salva l'effetto in corso", "Durée (secondes)": "Durata (secondi)", "Ajouter l'effet en cours": "Aggiungi l'effetto in corso", "Même durée pour tous": "Stessa durata per tutti", "Appliquer": "Applica", "🔀 Mélanger la liste": "🔀 Mescola la lista", "🎲 Transitions au hasard": "🎲 Transizioni casuali", "💾 Enregistrer la liste": "💾 Salva la lista", "Mes listes enregistrées": "Le mie liste salvate", "Les effets de la liste": "Gli effetti della lista", "Chercher mes guirlandes": "Cerca le mie luci", "Ajouter": "Aggiungi", "Luminosité": "Luminosità", "Inverser haut et bas": "Inverti alto e basso", "Inverser avant et arrière": "Inverti davanti e dietro", "Diagnostic": "Diagnostica", "Effets": "Effetti", "Hasard": "Caso", "Mes effets": "I miei effetti", "Liste": "Lista", "Guirlandes": "Luci", "Nom de la liste": "Nome della lista", "ou adresse IP": "o indirizzo IP", "+ Calque": "+ Livello", "+ Liste": "+ Lista", "Accélérations sur les basses": "Accelerazioni sui bassi", "Ambiance : calme ← → dynamique": "Atmosfera: calma ← → dinamica", "Aucun effet dans cette sélection.": "Nessun effetto in questa selezione.", "Aucune liste enregistrée.": "Nessuna lista salvata.", "Changements de couleurs sur les drops": "Cambi di colore sui drop", "Choisis au moins un effet.": "Scegli almeno un effetto.", "Favoris musique": "Preferiti musica", "Mes favoris": "I miei preferiti", "Flashs généraux sur les basses": "Flash generali sui bassi", "Luminosité du fond (0 = éteint)": "Luminosità dello sfondo (0 = spento)", "Luminosité sur les temps forts": "Luminosità sulle battute forti", "Marche arrière sur les gros drops": "Marcia indietro sui grandi drop", "Mouvement au tempo (à-coups sur chaque temps)": "Movimento a tempo (scatti a ogni battuta)", "Probabilité de scintillement": "Probabilità di scintillio", "Ralentis sur les gros drops": "Rallentamenti sui grandi drop", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Ancora niente. In Effetti, tocca «Salva».", "Scintillements ajoutés": "Scintille aggiunte", "Scintillements dans … des effets": "Scintille nel … degli effetti", "Transition quand la liste reboucle": "Transizione quando la lista ricomincia", "Transitions : douces ← → vives": "Transizioni: morbide ← → vivaci", "Vitesse des effets": "Velocità degli effetti", "DJ arrêté.": "DJ fermato.", "en attente de musique (ambiance douce)": "in attesa di musica (atmosfera soft)", "■ Arrêter le mode DJ": "■ Ferma la modalità DJ", "🤖 Lancer le mode DJ": "🤖 Avvia la modalità DJ", "★ Favori": "★ Preferito", "☆ Favori": "☆ Preferito", "★ Favoris": "★ Preferiti", "🎵 Ajouter aux favoris musique": "🎵 Aggiungi ai preferiti musica", "🎵 Retirer des favoris musique": "🎵 Rimuovi dai preferiti musica", "⭐ Mes favoris": "⭐ I miei preferiti", "🎵 Favoris musique": "🎵 Preferiti musica", "✓ Enregistré dans Mes effets": "✓ Salvato in I miei effetti", "Programme arrêté sur le téléphone.": "Il programma si è fermato sul telefono.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "Il motore è fermo. Chiudi e riapri l'app.", "intense": "intensa", "calme": "calma", "Calme": "Calmo", "Dynamique": "Dinamico", "Spectacle au hasard": "Spettacolo a caso", "Ma liste": "La mia lista", "Ma spirale": "La mia spirale", "Aide": "Aiuto", "Langue": "Lingua", "Fermer": "Chiudi", "Que fait cet effet ?": "Cosa fa questo effetto?", "Appuie sur Chercher mes guirlandes.": "Tocca Cerca le mie luci.", "Aucune guirlande connectée.": "Nessuna luce collegata.", "Recherche en cours (jusqu'à 20 secondes)...": "Ricerca in corso (fino a 20 secondi)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Nessuna luce trovata. Controlla il Wi-Fi.", "Connecte d'abord une guirlande.": "Collega prima una luce.", "Arc-en-ciel": "Arcobaleno", "Vitesse": "Velocità", "Fréquence des changements d'effet": "Frequenza dei cambi di effetto", "maximum": "massimo", "En cours": "In corso", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Consiglio: per tenere lo schermo acceso durante la musica, attiva «Resta attivo» nelle opzioni sviluppatore di Android (lo schermo resta acceso mentre il telefono è in carica) oppure usa un'app del Play Store che tiene lo schermo acceso. Dettagli nella guida ❓.", "Plages horaires": "Fasce orarie", "Activer les plages horaires": "Attiva le fasce orarie", "Luminosité de nuit": "Luminosità notturna", "Jour": "Giorno", "Nuit": "Notte", "Éteint": "Spento", "+ Ajouter une plage": "+ Aggiungi una fascia", "à": "alle", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Giorno: luminosità normale. Notte: luminosità ridotta. Spento: l'albero resta buio. Fuori da ogni fascia vale la modalità giorno. Le fasce accendono e spengono l'albero da sole.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "Il microfono si attiva da solo con la modalità DJ e si ferma con essa.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Sui bassi: flash generali e accelerazioni. Sui grandi drop: rallentamenti, marcia indietro, cambi di colore e di effetto. Lo scintillio non dipende dai bassi: a 0 % non ce n'è mai, altrimenti compaiono a caso raffiche di punti vistosi. Senza microfono il DJ resta in atmosfera soft.", "Neige qui s'accumule": "Neve che si accumula", "Sablier liquide": "Clessidra liquida", "Sablier de sable": "Clessidra di sabbia", "Tetris": "Tetris", "Nombre de filets": "Numero di filetti", "Épaisseur du filet": "Spessore del filetto", "Taille du sablier": "Dimensione della clessidra", "Épaisseur de la neige": "Spessore della neve", "Nombre de gouttes": "Numero di gocce", "Largeur des ondulations": "Larghezza delle increspature", "Taille des ondulations": "Dimensione delle increspature", "Vague douce": "Onda morbida", "Vers le centre": "Verso il centro", "Persiennes": "Persiane", "Rideau qui s'ouvre": "Sipario che si apre", "Cascade de colonnes": "Cascata di colonne", "Flash coloré": "Flash colorato", "Bandes alternées": "Fasce alternate", "Anneau lumineux": "Anello luminoso", "Durée moyenne d'un effet": "Durata media di un effetto", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Giorno: luminosità normale. Notte: luminosità ridotta. Fuori dalle fasce l'albero è spento. Le fasce accendono e spengono l'albero da sole.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temi tra cui sceglie il DJ (nessuno = tutti gli effetti)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modalità DJ: tieni lo schermo del telefono acceso e l'app aperta, altrimenti la musica non viene più ascoltata e le luci si bloccano. Leggi la guida (pulsante ❓ Aiuto sull'albero) o il README per i consigli.", "OK, lancer le mode DJ": "OK, avvia la modalità DJ", "Lire l'aide": "Leggi la guida", "Télécommande": "Telecomando", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Consenti il controllo da un altro dispositivo sullo stesso Wi-Fi", "Code à 4 chiffres": "Codice a 4 cifre", "Enregistrer le code": "Salva il codice", "Adresse à ouvrir :": "Indirizzo da aprire:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "Sull'altro dispositivo (iPhone, tablet, computer) apri l'indirizzo nel browser e digita il codice. Questo telefono deve restare acceso con l'app aperta. Attiva il telecomando solo su un Wi-Fi fidato.", "Version": "Versione", "Rechercher une mise à jour": "Cerca aggiornamenti", "Vérification en cours…": "Controllo in corso…", "Tu as la dernière version.": "Hai l'ultima versione.", "Impossible de vérifier (pas de connexion ?).": "Impossibile controllare (nessuna connessione?).", "Nouvelle version disponible :": "Nuova versione disponibile:", "Ouvrir la page de téléchargement": "Apri la pagina di download", "secondes": "secondi", "Réduire": "Riduci", "Aperçu": "Anteprima", "Douceur des scintillements": "Morbidezza degli scintillii", "Au hasard": "Casuale", "Balayage": "Scansione", "Vague": "Onda", "Mélangées": "Mescolati", "L'une après l'autre": "Una dopo l'altra", "Liste de lecture": "Playlist", "Mode DJ": "Modalità DJ", "Sans changement": "Nessuna modifica", "Cette plage empiète sur une autre plage.": "Questa fascia si sovrappone a un'altra.", "Le début et la fin sont identiques.": "Inizio e fine sono uguali.", "Durée totale :": "Durata totale:", "Code actuel :": "Codice attuale:", "Code enregistré": "Codice salvato", "Effets et listes": "Effetti e liste", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Esporta i tuoi effetti e le tue liste in un file per salvarli o condividerli, e importali su un altro telefono.", "Exporter mes favoris": "Esporta i miei preferiti", "Exporter la liste en cours": "Esporta la lista corrente", "Exporter mes listes enregistrées": "Esporta le mie liste salvate", "Importer un fichier": "Importa un file", "Import terminé.": "Importazione completata.", "Fichier non reconnu.": "File non riconosciuto.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Creata da Claude, un'IA, su richiesta di un umano testardo che voleva un albero che lampeggiasse meglio di quello dei vicini.", "Luminosité de l'effet": "Luminosità dell'effetto", "Écoulement": "Flusso", "Filet": "Filo", "Gouttes": "Gocce", "Épaisseur du filet ou des gouttes": "Spessore del filo o dimensione delle gocce", "Couleur fixe": "Colore fisso", "Fondu entre les couleurs": "Sfumatura tra i colori", "Respiration (0 = parfaitement fixe)": "Respiro (0 = perfettamente fisso)", "Allumer automatiquement au démarrage": "Accendi automaticamente all'avvio", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "All'avvio dell'app l'albero si riaccende da solo con ciò che girava prima (lista o modalità DJ). Se gli orari sono attivi, decidono loro.", "Sauvegarde complète": "Backup completo", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Un solo file con effetti, preferiti, liste, orari, impostazioni DJ e luci, per cambiare telefono o ritrovare tutto dopo una reinstallazione. Il codice del telecomando non è incluso.", "Sauvegarder tout": "Salva tutto", "Restaurer une sauvegarde": "Ripristina un backup", "Ça remplace tout : touche encore pour confirmer": "Sostituisce tutto: tocca ancora per confermare", "Sauvegarde restaurée.": "Backup ripristinato.", "Fichier de sauvegarde non reconnu.": "File di backup non riconosciuto.", "Générateur de GIF": "Generatore di GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crea una GIF animata da inviare all'app Twinkly.", "Ouvrir le générateur de GIF": "Apri il generatore di GIF", "Lun": "Lun", "Mar": "Mar", "Mer": "Mer", "Jeu": "Gio", "Ven": "Ven", "Sam": "Sab", "Dim": "Dom", "Dupliquer": "Duplica", "Du centre vers les côtés": "Dal centro verso i lati", "Des côtés vers le centre": "Dai lati verso il centro", "De haut en bas": "Dall'alto in basso", "De bas en haut": "Dal basso in alto", "De gauche à droite": "Da sinistra a destra", "De droite à gauche": "Da destra a sinistra", "Ambiance rapide": "Atmosfera rapida", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tocca un'atmosfera: l'albero si accende e la luce gira in ciclo per ore.", "Passer": "Salta", "Nouvel An": "Capodanno", "Halloween": "Halloween", "Fête": "Festa", "Aléatoire": "Casuale", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "La modalità DJ ascolta la musica con il microfono del telefono. Regola la sensibilità:", "Bienvenue dans Sapin Studio": "Benvenuto in Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Sto cercando le tue luci in rete. Questo telefono deve essere connesso allo stesso Wi-Fi delle luci.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Attenzione: gli effetti di luce (lampi, stroboscopio, lampeggi rapidi) possono dare fastidio a chi è sensibile alle luci intermittenti o soffre di epilessia fotosensibile.", "J'ai compris, on commence": "Ho capito, iniziamo", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Gli effetti della famiglia Musica reagiscono al suono: usano il microfono del telefono. Consenti il microfono quando lo chiede e lascia lo schermo acceso mentre suona: se lo schermo si spegne, il microfono si ferma e questi effetti smettono di muoversi.", "Journal de l'appli": "Registro dell'app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Gli arresti imprevisti dell'app e le perdite di connessione con le luci, per capire cosa è successo.", "Exporter": "Esporta", "Vider": "Svuota", "Touche encore pour vider": "Tocca ancora per svuotare", "Aucun événement pour l'instant.": "Nessun evento per ora.", "Rechercher automatiquement les mises à jour": "Cerca aggiornamenti automaticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "All'avvio, al massimo una volta al giorno, l'app legge su GitHub il numero dell'ultima versione. Non viene inviato nulla di te. È l'unica connessione a internet dell'app.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "All'avvio, al massimo una volta al giorno, l'app legge su GitHub il numero dell'ultima versione. Non viene inviato nulla di te. Puoi deselezionarlo qui o più tardi nella scheda Luci.", "Télécharger": "Scarica", "Eau qui remplit": "Acqua che riempie", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Gli orari hanno la priorità: l'atmosfera suona durante una fascia e si ferma alla fine.", "Images par seconde envoyées": "Fotogrammi al secondo inviati", "Connexion": "Connessione", "Automatismes": "Automazioni", "Sauvegardes": "Backup", "Outils et version": "Strumenti e versione", "Scintillements dans": "Scintillii in", "des effets": "degli effetti", "Luminosité globale": "Luminosità globale", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "La luminosità notturna vale solo con le fasce orarie (modalità Notte).", "Tester la fluidité (10 s)": "Testa la fluidità (10 s)", "Largeur des comètes": "Larghezza delle comete", "Largeur de l'ondulation": "Larghezza dell'ondulazione", "Taille de l'explosion": "Dimensione dell'esplosione", "Spéciaux": "Speciali", "auto": "auto", "Mesure approximative.": "Misura approssimativa.", "Allume d'abord le sapin, puis relance le test.": "Accendi prima l'albero, poi ripeti il test.", "Mesure en cours :": "Misurazione in corso:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Sia il telefono sia la rete mostrano scatti.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "Il problema sembra venire dal telefono: invia i fotogrammi in modo irregolare.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "Il problema sembra venire dalla rete: le ghirlande rispondono male o lentamente.", "Tout va bien : l'envoi est régulier.": "Tutto bene: l'invio è regolare.", "Plus longue pause :": "Pausa più lunga:", "cadence :": "frequenza:", "images par seconde (objectif": "fotogrammi al secondo (obiettivo", "réponse des guirlandes :": "risposta delle ghirlande:", "aucune": "nessuna", "erreurs réseau :": "errori di rete:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 di default, ciò che le ghirlande di solito annunciano. Più alto spesso non serve e il telefono lavora di più; più basso, i movimenti veloci sono meno fluidi. Se l'albero scatta, prova più valori.", "Compte à rebours automatique le 31 décembre": "Conto alla rovescia automatico il 31 dicembre", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Il 31 dicembre alle 23:59:50 l'albero mostra 10, 9, 8… e finisce con i fuochi d'artificio a mezzanotte in punto, anche se era spento. Poi torna a ciò che faceva. L'app deve restare aperta.", "Effet précédent": "Effetto precedente", "Effet suivant": "Effetto successivo", "Éteindre dans": "Spegni tra", "Lancer": "Avvia", "Annuler": "Annulla", "Extinction dans": "Spegnimento tra", "Télécommande avec cette application": "Usa questa app come telecomando", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Spunta sul telefono che fa da telecomando, non su quello che comanda l'albero. L'app non avvia più il motore: apre il telecomando dell'altro telefono (indirizzo e codice sono nel suo blocco Telecomando), e i pulsanti della notifica comandano lo stesso telefono.", "Adresse, ex. http://192.168.1.20:8170": "Indirizzo, es. http://192.168.1.20:8170", "Utiliser": "Usa", "Disponible seulement dans l'appli Android.": "Disponibile solo nell'app Android.", "Écris l'adresse et le code à 4 chiffres.": "Scrivi l'indirizzo e il codice a 4 cifre.", "Du centre vers le haut et le bas": "Dal centro verso l'alto e il basso", "Du haut et du bas vers le centre": "Dall'alto e dal basso verso il centro"}};
+function twice(b,text,fn){let t=0;const old=b.textContent;
+  b.onclick=()=>{if(t){clearTimeout(t);t=0;b.textContent=old;fn();}
+    else{b.textContent=text;t=setTimeout(()=>{t=0;b.textContent=old},4000);}};}
+let openItem=-1,openStage=-1,openFav=-1,renaming='';
+function lineHead(title,bits,on,fn){          /* une ligne résumée, qui s'ouvre au toucher */
+  const sub=el('div',{className:'sub'});
+  bits.forEach((b,k)=>sub.append(k?' · ':'',el('span',{textContent:b})));
+  return el('div',{className:'lhead'+(on?' open':''),onclick:fn,role:'button',tabIndex:0,ariaExpanded:String(on),
+    onkeydown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fn();}}},
+    el('div',{className:'grow',style:'min-width:0'},el('div',{textContent:title}),bits.length?sub:''),el('i',{textContent:'▸'}));}
+function nameField(name,send){
+  const q=el('input',{value:name,maxLength:40,className:'grow'}),ok=()=>{renaming='';const v=q.value.trim();
+    if(v&&v!==name)send(v);else{window.lastFavs=null;show(S,true);filmShow(S);}};
+  q.onkeydown=e=>{if(e.key==='Enter')ok();};setTimeout(()=>{q.focus();q.select();},50);
+  return el('div',{className:'row'},q,el('button',{className:'on',textContent:'Valider',onclick:ok}));}
+let stagesKey='',timerKey='',stageKey='',favKey='',filmTimer=0,capHold=false;
+function capText(f){const n=Math.floor(f.full*$('fcmem').value/100);$('fcfilmsv').textContent=$('fcfilms').value;
+  $('fcmemv').textContent=$('fcmem').value+' %'+(f.full&&f.fps?' · '+Math.floor(n/f.fps)+' s':'');}
+function span(t){t=Math.round(t);return t<60?t+' s':t<3600?Math.floor(t/60)+' min'+(t%60?' '+t%60+' s':''):Math.floor(t/3600)+' h '+Math.round(t%3600/60)+' min';}
+function filmShow(s){
+  const f=s.film;if(!f)return;
+  if(f.busy&&!filmTimer)filmTimer=setTimeout(async()=>{filmTimer=0;try{const l=await(await fetch('/state?rev='+S.rev)).json();show(Object.assign({},S,l));}catch(e){}},500);
+  for(const b of ['filmtest','filmlook','filmwipe','filmlive','stageplay','stagewipe','stageall'])$(b).disabled=f.busy;
+  for(const box of document.querySelectorAll('.filmout')){
+    const kids=[];
+    const lines=(t,o)=>t.split('\n').forEach(x=>kids.push(el('div',Object.assign({textContent:tr(x)},o||{}))));
+    if(f.busy)kids.push(el('div',{textContent:tr((f.step||'Lecture de la mémoire').split('\n')[0])+' · '+f.pct+' %'}));
+    else if(f.step&&!f.error)lines(f.step);
+    if(f.busy)kids.push(el('progress',{max:100,value:f.pct,style:'width:100%'}));
+    if(f.error){kids.push(el('div',{textContent:tr('Échec :'),style:'color:#ffb3b3'}));lines(f.error,{style:'color:#ffb3b3'});}
+    if(f.kept&&!f.busy)kids.push(el('div',{className:'row'},el('button',{className:'grow on',textContent:tr('Garder ce qui est passé et le jouer')+' ('+f.kept+')',onclick:()=>post({do:'film_keep'})})));
+    if(f.ask&&!f.busy)kids.push(el('div',{textContent:'Il faut vider la mémoire des guirlandes. Les effets mis par l\'appli Twinkly seront effacés aussi.',style:'color:#ffd28a'}),
+      el('div',{className:'row'},el('button',{className:'grow on',textContent:'Tout effacer et enregistrer',onclick:()=>post({do:'film_save',wipe:true})})));
+    const key=JSON.stringify([f.busy,f.step,f.pct,f.error,f.ask,f.kept,lang]);
+    if(box.dataset.k!==key){box.dataset.k=key;box.replaceChildren(...kids);}
+  }
+  const nb=v=>String(Math.round(v*100)/100).replace('.',',');
+  $('filmmem').textContent=f.memory.map(m=>m.ip+' : '+m.free+' images libres sur '+m.total+' ('+Math.floor(m.free/f.fps)+' s sur '+Math.floor(m.total/f.fps)+' s à '+nb(f.fps)+' images/s)'
+    +(m.sync?' · groupe Twinkly : '+m.sync:'')+m.films.map(x=>'\n  '+x[0]+' : '+x[1]+' images'+(x[2]?' à '+nb(x[2])+'/s':'')+(x[3]?'':' (pas de Sapin Studio)')).join('')).join('\n');
+  const fk=JSON.stringify((s.favorites||[]).map(x=>x.name));
+  if(fk!==favKey){favKey=fk;$('stagefav').replaceChildren(el('option',{value:'',textContent:'L\'effet en cours'}),...(s.favorites||[]).map((x,i)=>el('option',{value:i,textContent:x.name})));}
+  $('stagesnow').textContent=f.stages.length||'';$('stagekeep').disabled=!f.stage.length;
+  const zk=JSON.stringify([f.stages,!f.stage.length]);
+  if(zk!==stagesKey){stagesKey=zk;const safe=!f.stage.length||f.stages.some(x=>x[2]);
+    $('stages').replaceChildren(...f.stages.map((x,i)=>{
+      const go=el('button',{className:'grow',textContent:x[2]?'✓ Affiché':'Ouvrir',disabled:x[2]}),del=el('button',{textContent:'✕',ariaLabel:tr('Supprimer')});
+      const open=()=>{openStage=-1;post({do:'film_open',i});};
+      if(safe)go.onclick=open;else twice(go,'Remplace la liste : appuie encore',open);
+      twice(del,'Supprimer ?',()=>post({do:'film_drop',i}));
+      return el('div',{style:'border-top:1px solid #2a2f58;padding:6px 0'},el('div',{},el('span',{textContent:x[0]}),' · ',el('span',{textContent:x[1]+(x[1]>1?' effets':' effet')})),el('div',{className:'row'},go,del));}));
+    if(!f.stages.length)$('stages').textContent='Aucun spectacle enregistré.';}
+  const sk=JSON.stringify([f.stage,openStage,renaming]);
+  $('stagenow').textContent=f.stage.length?tr(f.places+(f.places>1?' films':' film')+' sur '+f.slots):'';$('stagenow').style.color=f.places>f.slots?'#ffb3b3':'';
+  if(sk!==stageKey){stageKey=sk;
+    const field=(i,key,v,min,max,label)=>el('label',{className:'grow',style:'font-size:13px'},el('span',{textContent:label}),
+      el('input',{type:'number',min,max,value:v,style:'width:100%',onchange:e=>post({do:'film_set',i,key,value:Number(e.target.value)||v})}));
+    const pick=(i,v)=>{const q=el('select',{style:'width:100%',onchange:e=>post({do:'film_set',i,key:'trans',value:e.target.value})},
+      ...['Aucune',...(s.transitions||S.transitions).filter(t=>t!=='Aucune')].map(t=>el('option',{value:t,textContent:t})));q.value=v;
+      return el('label',{className:'grow',style:'font-size:13px;flex:2'},el('span',{textContent:'Transition vers le suivant'}),q);};
+    $('stage').replaceChildren(...f.stage.map((x,i)=>{
+      const on=openStage===i,last=f.stage.length>1&&x[3]!=='Aucune';
+      const box=el('div',{className:'line'},lineHead((i+1)+'. '+x[0],[tr('boucle')+' '+nb(x[5])+' s'+(Math.abs(x[5]-x[1])>.5?' ('+tr('choisi')+' '+x[1]+')':''),tr('joue')+' '+span(x[6]),...(last?[x[3]]:[])],on,
+        ()=>{openStage=on?-1:i;renaming='';filmShow(S);}));
+      if(on)box.append(
+        renaming==='stage'?nameField(x[0],v=>post({do:'film_set',i,key:'name',value:v})):'',
+        el('div',{className:'row'},field(i,'loop',x[1],2,60,'Boucle (secondes)'),field(i,'play',x[2],5,7200,'Joue pendant (secondes)')),
+        Math.abs(x[5]-x[1])>.5||Math.abs(x[6]-x[2])>.5?el('div',{style:'font-size:13px;color:#a9aed0',textContent:'Ajusté pour finir l\'effet, sans le couper au milieu.'}):'',
+        f.stage.length>1?el('div',{className:'row'},pick(i,x[3]),x[3]==='Aucune'?'':field(i,'trans_time',x[4],1,10,'Durée (s)')):'',
+        el('div',{className:'row'},el('button',{className:'grow',textContent:'✏️ Renommer',onclick:()=>{renaming=renaming?'':'stage';filmShow(S);}}),
+          el('button',{textContent:'↑',disabled:!i,onclick:()=>{openStage=i-1;post({do:'film_up',i})}}),
+          el('button',{textContent:'↓',disabled:i===f.stage.length-1,onclick:()=>{openStage=i+1;post({do:'film_up',i:i+1})}}),
+          el('button',{textContent:'✕',onclick:()=>{openStage=-1;post({do:'film_del',i})}})));
+      return box;}));
+    }
+  const room=f.fps?Math.floor(f.room/f.fps):0,used=Math.ceil(f.used),n=f.stage.length;
+  const overM=room&&used>room,overF=f.places>f.slots,of=room?' sur '+room:'';
+  $('stageinfo').textContent=[tr(f.places+(f.places>1?' films':' film')+' sur '+f.slots+', '+used+' s'+of),tr('Durée totale :')+' '+span(f.plays)]
+    .concat(overF?[tr('Trop de films : enlève un effet ou une transition.')]:overM?[tr('Trop lourd : raccourcis des boucles ou enlève un effet.')]:[]).join('\n');
+  $('stageinfo').style.color=overM||overF?'#ffb3b3':'#a9aed0';
+  $('stageplay').textContent=f.recorded?'Arrêter le spectacle':'▶ Lancer dans le sapin';
+  for(const [id,v,top] of [['fcfilms',f.slots,f.hard],['fcmem',f.cap.memory,100]])if(document.activeElement!==$(id)||!capHold){$(id).max=top;$(id).value=v;}
+  if(!capHold)capText(f);
+  $('fmseen').textContent=tr(f.known&&f.full?'Ton sapin peut jouer '+f.hard+' films à la suite, '+Math.floor(f.full/f.fps)+' s au total.':'Pas encore mesuré.');
+  const tk=JSON.stringify(f.timer)+f.error;
+  if(tk!==timerKey){timerKey=tk;$('ftimer').checked=f.timer.on;$('fton').value=f.timer.start;$('ftoff').value=f.timer.end;}
+  for(const k of ['ftimer','fton','ftoff'])$(k).disabled=f.busy;
+  $('fmgo').disabled=f.busy;$('fmforget').disabled=f.busy||!f.known;
+  if(!$('srtrans').options.length&&S.transitions)$('srtrans').replaceChildren(...['Aucune','Au hasard',...S.transitions.filter(t=>t!=='Aucune')].map(t=>el('option',{value:t,textContent:t})));
+  if(!$('alltrans').options.length&&S.transitions)$('alltrans').replaceChildren(el('option',{value:'',textContent:'Ne pas changer'}),...['Aucune',...S.transitions.filter(t=>t!=='Aucune')].map(t=>el('option',{value:t,textContent:t})));
+  $('srgo').disabled=f.busy;
+  $('stageadd').disabled=f.stage.length>=f.slots;$('stagesave').disabled=f.busy||!f.stage.length;
+}
+const PRE=[1,2,5,10,30,70,150,300,500,1000,1500,2000];let preHold=false,hitsSeen=-1;
+function preText(n,fps){const t=n/fps;$('preloadv').textContent=n+(n>1?' images':' image')+' ('+(t<10?t.toFixed(1).replace('.',','):Math.round(t))+' s)';}
+const TR={"es": {"Bandes de couleurs": "Bandas de colores", "Spirale": "Espiral", "Phare tournant": "Faro giratorio", "Anneaux du centre": "Anillos del centro", "Vague qui remplit": "Ola que llena", "Grosse vague": "Gran ola", "Dégradé qui défile": "Degradado en movimiento", "Respiration": "Respiración", "Rideau de scène": "Telón de escenario", "Guirlandes empilées": "Guirnaldas apiladas", "Plasma": "Plasma", "Scintillements": "Destellos", "Cascade scintillante": "Cascada brillante", "Neige": "Nieve", "Congère de neige": "Ventisca", "Illumination du sapin": "Iluminación del árbol", "Bougies": "Velas", "Feu": "Fuego", "Feux d'artifice": "Fuegos artificiales", "Compte à rebours": "Cuenta atrás", "Poussière de fée": "Polvo de hadas", "Lucioles": "Luciérnagas", "Tornade enchantée": "Tornado encantado", "Double hélice": "Doble hélice", "Comètes magiques": "Cometas mágicos", "Papillon": "Mariposa", "Vitrail": "Vidriera", "Lampe à lave": "Lámpara de lava", "Onde de choc": "Onda de choque", "Aurore boréale": "Aurora boreal", "Galaxie": "Galaxia", "Kaléidoscope": "Caleidoscopio", "Éclairs": "Relámpagos", "Pluie de météores": "Lluvia de meteoros", "Bulle voyageuse": "Burbuja viajera", "Bulles qui éclatent": "Burbujas que estallan", "Cœurs qui montent": "Corazones que suben", "Cœur battant": "Corazón latiendo", "Citrouilles": "Calabazas", "Chauves-souris": "Murciélagos", "Fantômes": "Fantasmas", "Feuilles d'automne": "Hojas de otoño", "Confettis": "Confeti", "Ballons": "Globos", "Gâteau d'anniversaire": "Tarta de cumpleaños", "Fusées de fête": "Cohetes de fiesta", "Boule disco": "Bola de discoteca", "Égaliseur": "Ecualizador", "Ola du stade": "Ola de estadio", "Océan": "Océano", "Fleurs qui éclosent": "Flores que brotan", "Sucre d'orge": "Bastón de caramelo", "Cadeaux": "Regalos", "Lames tournantes": "Aspas giratorias", "Gyroscope fou": "Giroscopio loco", "Damier 3D": "Tablero 3D", "Culbuto": "Tentetieso", "Balles rebondissantes": "Pelotas rebotando", "Tremblement de terre": "Terremoto", "Machine à laver": "Lavadora", "Big bang": "Big bang", "Trou noir": "Agujero negro", "Glitch": "Glitch", "Ascenseurs fous": "Ascensores locos", "Gelée tremblotante": "Gelatina temblorosa", "Laser éventail": "Láser abanico", "Laser balayage": "Láser barrido", "Lasers croisés": "Láseres cruzados", "Laser show": "Show láser", "Pluie de lasers": "Lluvia de láseres", "Projecteurs": "Focos", "Basses": "Graves", "Bandes en sens inverse": "Bandas en sentido contrario", "Spirales contraires": "Espirales opuestas", "Petits serpents": "Serpientes pequeñas", "Pluie numérique": "Lluvia digital", "Ping-pong de lumière": "Ping-pong de luz", "Boule à facettes": "Bola de espejos", "Stroboscope": "Estroboscopio", "Tunnel de lumière": "Túnel de luz", "Spectre musical": "Espectro musical", "Pulsations": "Pulsaciones", "Flash au rythme": "Flash al ritmo", "Niveau de volume": "Nivel de volumen", "Formes": "Formas", "Noël": "Navidad", "Magie": "Magia", "Fêtes & saisons": "Fiestas y estaciones", "Déjantés 3D": "Locuras 3D", "Boîte de nuit": "Discoteca", "Musique": "Música", "Bas vers haut": "De abajo a arriba", "Haut vers bas": "De arriba a abajo", "Gauche vers droite": "De izquierda a derecha", "Droite vers gauche": "De derecha a izquierda", "Arrière vers avant": "De atrás hacia delante", "Avant vers arrière": "De delante hacia atrás", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Del centro hacia fuera", "Autour du sapin": "Alrededor del árbol", "Fondu": "Fundido", "Balayage vers le haut": "Barrido hacia arriba", "Balayage vers le bas": "Barrido hacia abajo", "Balayage gauche-droite": "Barrido izquierda-derecha", "Balayage arrière-avant": "Barrido atrás-delante", "Spirale magique": "Espiral mágica", "Depuis le centre": "Desde el centro", "Étincelles magiques": "Chispas mágicas", "Passage par le noir": "Paso por negro", "Éclair blanc": "Destello blanco", "Pixels aléatoires": "Píxeles aleatorios", "Aucune": "Ninguna", "En bas": "Abajo", "Au centre": "En el centro", "En haut": "Arriba", "À gauche": "A la izquierda", "À droite": "A la derecha", "En bas et en haut": "Abajo y arriba", "Les deux coins du bas": "Las dos esquinas de abajo", "Ajouter la lumière": "Sumar la luz", "Poser par-dessus": "Poner encima", "Luminosité au rythme": "Brillo al ritmo", "Vitesse selon le volume": "Velocidad según el volumen", "Luminosité et vitesse": "Brillo y velocidad", "Anneaux à chaque temps fort": "Anillos en cada tiempo fuerte", "Calme la torsion": "Calma la torsión", "Densité des boules": "Densidad de las bolas", "Douceur du bord": "Suavidad del borde", "Durée de chaque éclair": "Duración de cada relámpago", "Envergure": "Envergadura", "Faisceaux par source": "Haces por fuente", "Fondu entre les bandes": "Fundido entre bandas", "Force des secousses": "Fuerza de las sacudidas", "Hauteur de la lumière": "Altura de la luz", "Hauteur des colonnes": "Altura de las columnas", "Hauteur des flammes": "Altura de las llamas", "Hauteur du rideau": "Altura de la cortina", "Hauteur maximale": "Altura máxima", "Largeur de la ola": "Anchura de la ola", "Largeur de la vague": "Anchura de la ola", "Largeur des anneaux (100 = collés)": "Anchura de los anillos (100 = pegados)", "Largeur des bandes (100 = collées)": "Anchura de las bandas (100 = pegadas)", "Largeur des bras": "Anchura de los brazos", "Largeur des couleurs": "Anchura de los colores", "Largeur des faisceaux": "Anchura de los haces", "Largeur des faisceaux (100 = collés)": "Anchura de los haces (100 = pegados)", "Largeur des flammes": "Anchura de las llamas", "Largeur des pixels": "Anchura de los píxeles", "Largeurs qui changent au hasard": "Anchuras que cambian al azar", "Longueur de la cascade": "Longitud de la cascada", "Longueur de la traîne": "Longitud de la estela", "Longueur de la traînée": "Longitud de la estela", "Longueur des serpents": "Longitud de las serpientes", "Longueur des traits": "Longitud de los trazos", "Longueur des traînées": "Longitud de las estelas", "Nombre d'anneaux": "Número de anillos", "Nombre d'explosions": "Número de explosiones", "Nombre d'étages": "Número de pisos", "Nombre de balles": "Número de pelotas", "Nombre de ballons": "Número de globos", "Nombre de bandes": "Número de bandas", "Nombre de bougies": "Número de velas", "Nombre de branches": "Número de ramas", "Nombre de bras": "Número de brazos", "Nombre de bulles": "Número de burbujas", "Nombre de cadeaux": "Número de regalos", "Nombre de cercles": "Número de círculos", "Nombre de chauves-souris": "Número de murciélagos", "Nombre de citrouilles": "Número de calabazas", "Nombre de colonnes": "Número de columnas", "Nombre de comètes": "Número de cometas", "Nombre de couleurs en rond": "Número de colores en círculo", "Nombre de couloirs": "Número de carriles", "Nombre de cœurs": "Número de corazones", "Nombre de disques": "Número de discos", "Nombre de faisceaux": "Número de haces", "Nombre de fantômes": "Número de fantasmas", "Nombre de feuilles": "Número de hojas", "Nombre de fleurs": "Número de flores", "Nombre de flocons": "Número de copos", "Nombre de fusées": "Número de cohetes", "Nombre de fées": "Número de hadas", "Nombre de lames": "Número de láminas", "Nombre de lucioles": "Número de luciérnagas", "Nombre de morceaux": "Número de trozos", "Nombre de météores": "Número de meteoros", "Nombre de projecteurs": "Número de focos", "Nombre de quartiers": "Número de gajos", "Nombre de serpents": "Número de serpientes", "Nombre de torsades": "Número de torsiones", "Nombre de tours": "Número de vueltas", "Nombre de tranches": "Número de rebanadas", "Part de facettes allumées": "Proporción de facetas encendidas", "Profondeur (100 = jusqu'au noir)": "Profundidad (100 = hasta el negro)", "Quantité d'éclats": "Cantidad de chispas", "Quantité d'étoiles": "Cantidad de estrellas", "Quantité de confettis": "Cantidad de confeti", "Quantité de traits": "Cantidad de trazos", "Rythme des éclairs": "Ritmo de los relámpagos", "Scintillement des boules": "Destello de las bolas", "Taille de la bulle": "Tamaño de la burbuja", "Taille de la galaxie": "Tamaño de la galaxia", "Taille des ailes": "Tamaño de las alas", "Taille des balles": "Tamaño de las pelotas", "Taille des ballons": "Tamaño de los globos", "Taille des boules": "Tamaño de las bolas", "Taille des bulles": "Tamaño de las burbujas", "Taille des cadeaux": "Tamaño de los regalos", "Taille des cases": "Tamaño de las casillas", "Taille des chiffres": "Tamaño de los dígitos", "Taille des citrouilles": "Tamaño de las calabazas", "Taille des confettis": "Tamaño del confeti", "Taille des couches": "Tamaño de las capas", "Taille des cœurs": "Tamaño de los corazones", "Taille des explosions": "Tamaño de las explosiones", "Taille des facettes": "Tamaño de las facetas", "Taille des fantômes": "Tamaño de los fantasmas", "Taille des feuilles": "Tamaño de las hojas", "Taille des flammes": "Tamaño de las llamas", "Taille des flocons": "Tamaño de los copos", "Taille des gerbes": "Tamaño de las explosiones", "Taille des lucioles": "Tamaño de las luciérnagas", "Taille des motifs": "Tamaño de los motivos", "Taille des météores": "Tamaño de los meteoros", "Taille des points": "Tamaño de los puntos", "Taille des ronds": "Tamaño de los círculos", "Taille des taches": "Tamaño de las manchas", "Taille des vagues": "Tamaño de las olas", "Taille des zones qui flashent": "Tamaño de las zonas que destellan", "Taille des étoiles": "Tamaño de las estrellas", "Taille du cœur": "Tamaño del corazón", "Taille du gâteau": "Tamaño de la tarta", "Torsion": "Torsión", "Écart des spirales": "Separación de las espirales", "Écart entre les bandes": "Separación entre bandas", "Écart entre les tours": "Separación entre vueltas", "Épaisseur de l'onde": "Grosor de la onda", "Épaisseur de l'éclair": "Grosor del rayo", "Épaisseur des anneaux": "Grosor de los anillos", "Épaisseur des brins": "Grosor de los hilos", "Épaisseur des cercles": "Grosor de los círculos", "Épaisseur des disques": "Grosor de los discos", "Épaisseur des joints noirs": "Grosor de las juntas negras", "Épaisseur des lames": "Grosor de las cuchillas", "Épaisseur des ondes": "Grosor de las ondas", "Allumer sur le sapin": "Encender en el árbol", "● Allumé sur le sapin (toucher pour arrêter)": "● Encendido en el árbol (toca para parar)", "Calques (effets superposés)": "Capas (efectos superpuestos)", "Mélange": "Mezcla", "Retirer": "Quitar", "Effet": "Efecto", "Couleurs": "Colores", "Autre": "Otro", "Supprimer": "Eliminar", "Supprimer cette couleur": "Eliminar este color", "Couleur sur mesure": "Color personalizado", "Plus ou moins de blanc": "Más o menos blanco", "Tout en arc-en-ciel": "Todo en arcoíris", "Réglages": "Ajustes", "🎲 Aléatoire pour cet effet": "🎲 Aleatorio para este efecto", "Point de départ": "Punto de partida", "Orientation": "Orientación", "Fond (derrière l'effet)": "Fondo (detrás del efecto)", "Couleur des scintillements": "Color de los destellos", "Garder cet effet": "Conservar este efecto", "⭐ Enregistrer": "⭐ Guardar", "Effets où le hasard pioche": "Efectos entre los que elige el azar", "Tous": "Todos", "Aucun": "Ninguno", "Choisir effet par effet": "Elegir efecto por efecto", "Style": "Estilo", "Calques par effet": "Capas por efecto", "🎲 Un effet au hasard": "🎲 Un efecto al azar", "Créer un spectacle au hasard": "Crear un espectáculo al azar", "Nombre d'effets": "Número de efectos", "Durées automatiques": "Duraciones automáticas", "Secondes par effet": "Segundos por efecto", "Créer et lancer": "Crear y reproducir", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Sustituye la lista de reproducción actual. La duración de cada efecto varía en torno al valor elegido.", "💾 Enregistrer ce spectacle": "💾 Guardar este espectáculo", "Mode DJ automatique": "Modo DJ automático", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temas entre los que elige el DJ (ninguno = todos los efectos):", "Le sapin écoute la musique": "El árbol escucha la música", "🎤 Écouter la musique": "🎤 Escuchar la música", "■ Arrêter l’écoute": "■ Dejar de escuchar", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "El teléfono escucha con su micrófono: ponlo cerca del altavoz. Mantén esta página abierta y la pantalla encendida. Los efectos de la familia «Música» siguen el ritmo; sin micrófono reproducen un ritmo de ejemplo.", "Sensibilité": "Sensibilidad", "Tous les effets": "Todos los efectos", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Todos los efectos»: la luz y/o la velocidad de cualquier efecto sigue la música.", "Mes effets enregistrés": "Mis efectos guardados", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoritos: efectos generales · 🎵 Favoritos de música: efectos reservados a ambientes musicales. Ambas selecciones están disponibles en Azar y en el modo DJ.", "⏮ Précédent": "⏮ Anterior", "▶ Lancer": "▶ Iniciar", "Suivant ⏭": "Siguiente ⏭", "En boucle": "En bucle", "Stop": "Parar", "💾 Enregistrer l'effet en cours": "💾 Guardar el efecto actual", "Durée (secondes)": "Duración (segundos)", "Ajouter l'effet en cours": "Añadir el efecto actual", "Même durée pour tous": "Misma duración para todos", "Appliquer": "Aplicar", "🔀 Mélanger la liste": "🔀 Mezclar la lista", "🎲 Transitions au hasard": "🎲 Transiciones al azar", "💾 Enregistrer la liste": "💾 Guardar la lista", "Mes listes enregistrées": "Mis listas guardadas", "Les effets de la liste": "Los efectos de la lista", "Chercher mes guirlandes": "Buscar mis guirnaldas", "Ajouter": "Añadir", "Luminosité": "Brillo", "Inverser haut et bas": "Invertir arriba y abajo", "Inverser avant et arrière": "Invertir delante y detrás", "Diagnostic": "Diagnóstico", "Effets": "Efectos", "Hasard": "Azar", "Mes effets": "Mis efectos", "Liste": "Lista", "Guirlandes": "Guirnaldas", "Nom de la liste": "Nombre de la lista", "ou adresse IP": "o dirección IP", "+ Calque": "+ Capa", "+ Liste": "+ Lista", "Accélérations sur les basses": "Aceleraciones en los graves", "Ambiance : calme ← → dynamique": "Ambiente: calmado ← → dinámico", "Aucun effet dans cette sélection.": "Ningún efecto en esta selección.", "Aucune liste enregistrée.": "Ninguna lista guardada.", "Changements de couleurs sur les drops": "Cambios de color en los drops", "Choisis au moins un effet.": "Elige al menos un efecto.", "Favoris musique": "Favoritos de música", "Mes favoris": "Mis favoritos", "Flashs généraux sur les basses": "Destellos generales en los graves", "Luminosité du fond (0 = éteint)": "Brillo del fondo (0 = apagado)", "Luminosité sur les temps forts": "Brillo en los tiempos fuertes", "Marche arrière sur les gros drops": "Marcha atrás en los grandes drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movimiento al tempo (golpes en cada tiempo)", "Probabilité de scintillement": "Probabilidad de destello", "Ralentis sur les gros drops": "Cámara lenta en los grandes drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nada por ahora. En Efectos, toca «Guardar».", "Scintillements ajoutés": "Destellos añadidos", "Scintillements dans … des effets": "Destellos en … de los efectos", "Transition quand la liste reboucle": "Transición cuando la lista vuelve a empezar", "Transitions : douces ← → vives": "Transiciones: suaves ← → vivas", "Vitesse des effets": "Velocidad de los efectos", "DJ arrêté.": "DJ detenido.", "en attente de musique (ambiance douce)": "esperando música (ambiente suave)", "■ Arrêter le mode DJ": "■ Detener el modo DJ", "🤖 Lancer le mode DJ": "🤖 Iniciar el modo DJ", "★ Favori": "★ Favorito", "☆ Favori": "☆ Favorito", "★ Favoris": "★ Favoritos", "🎵 Ajouter aux favoris musique": "🎵 Añadir a favoritos de música", "🎵 Retirer des favoris musique": "🎵 Quitar de favoritos de música", "⭐ Mes favoris": "⭐ Mis favoritos", "🎵 Favoris musique": "🎵 Favoritos de música", "✓ Enregistré dans Mes effets": "✓ Guardado en Mis efectos", "Programme arrêté sur le téléphone.": "El programa se detuvo en el teléfono.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "El motor está detenido. Cierra y vuelve a abrir la app.", "intense": "intensa", "calme": "tranquila", "Calme": "Calmado", "Dynamique": "Dinámico", "Spectacle au hasard": "Espectáculo al azar", "Ma liste": "Mi lista", "Ma spirale": "Mi espiral", "Aide": "Ayuda", "Langue": "Idioma", "Fermer": "Cerrar", "Que fait cet effet ?": "¿Qué hace este efecto?", "Appuie sur Chercher mes guirlandes.": "Pulsa Buscar mis guirnaldas.", "Aucune guirlande connectée.": "Ninguna guirnalda conectada.", "Recherche en cours (jusqu'à 20 secondes)...": "Buscando (hasta 20 segundos)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "No se encontró ninguna guirnalda. Comprueba el Wi-Fi.", "Connecte d'abord une guirlande.": "Conecta primero una guirnalda.", "Arc-en-ciel": "Arcoíris", "Vitesse": "Velocidad", "maximum": "máximo", "Fréquence des changements d'effet": "Frecuencia de cambio de efecto", "En cours": "En reproducción", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Consejo: para que la pantalla siga encendida con la música, activa «Mantener activo» en las opciones de desarrollador de Android (la pantalla sigue encendida mientras el teléfono carga), o usa una app de Play Store que mantenga la pantalla encendida. Más detalles en la ayuda ❓.", "Plages horaires": "Horarios", "Activer les plages horaires": "Activar los horarios", "Luminosité de nuit": "Brillo nocturno", "Jour": "Día", "Nuit": "Noche", "Éteint": "Apagado", "+ Ajouter une plage": "+ Añadir un horario", "à": "a", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Día: brillo normal. Noche: brillo reducido. Apagado: el árbol se queda a oscuras. Fuera de cualquier horario se aplica el modo día. Los horarios encienden y apagan el árbol solos.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "El micrófono se activa solo con el modo DJ y se detiene con él.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "En los graves: destellos generales y aceleraciones. En los grandes drops: cámara lenta, marcha atrás, cambios de color y de efecto. El destello no depende de los graves: al 0 % no hay nunca; si no, aparecen ráfagas de puntos llamativos al azar. Sin micrófono, el DJ se queda en ambiente suave.", "Neige qui s'accumule": "Nieve que se acumula", "Sablier liquide": "Reloj de arena líquido", "Sablier de sable": "Reloj de arena", "Tetris": "Tetris", "Nombre de filets": "Número de hilos", "Épaisseur du filet": "Grosor del hilo", "Taille du sablier": "Tamaño del reloj de arena", "Épaisseur de la neige": "Grosor de la nieve", "Nombre de gouttes": "Número de gotas", "Largeur des ondulations": "Anchura de las ondas", "Taille des ondulations": "Tamaño de las ondas", "Vague douce": "Ola suave", "Vers le centre": "Hacia el centro", "Persiennes": "Persianas", "Rideau qui s'ouvre": "Cortina que se abre", "Cascade de colonnes": "Cascada de columnas", "Flash coloré": "Destello de color", "Bandes alternées": "Bandas alternas", "Anneau lumineux": "Anillo luminoso", "Durée moyenne d'un effet": "Duración media de un efecto", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Día: brillo normal. Noche: brillo reducido. Fuera de las franjas, el árbol está apagado. Las franjas encienden y apagan el árbol solas.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temas entre los que elige el DJ (ninguno = todos los efectos)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modo DJ: mantén la pantalla del teléfono encendida y la app abierta; si no, ya no se oye la música y las guirnaldas se congelan. Lee la ayuda (botón ❓ Ayuda sobre el árbol) o el README para ver consejos.", "OK, lancer le mode DJ": "OK, iniciar el modo DJ", "Lire l'aide": "Leer la ayuda", "Télécommande": "Mando a distancia", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Permitir el control desde otro dispositivo de la misma Wi-Fi", "Code à 4 chiffres": "Código de 4 cifras", "Enregistrer le code": "Guardar el código", "Adresse à ouvrir :": "Dirección que abrir:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "En el otro dispositivo (iPhone, tableta, ordenador), abre la dirección en el navegador y escribe el código. Este teléfono debe seguir encendido con la app abierta. Activa el mando a distancia solo en una Wi-Fi de confianza.", "Version": "Versión", "Rechercher une mise à jour": "Buscar actualizaciones", "Vérification en cours…": "Comprobando…", "Tu as la dernière version.": "Tienes la última versión.", "Impossible de vérifier (pas de connexion ?).": "No se pudo comprobar (¿sin conexión?).", "Nouvelle version disponible :": "Nueva versión disponible:", "Ouvrir la page de téléchargement": "Abrir la página de descarga", "secondes": "segundos", "Réduire": "Reducir", "Aperçu": "Vista previa", "Douceur des scintillements": "Suavidad de los destellos", "Au hasard": "Al azar", "Balayage": "Barrido", "Vague": "Ola", "Mélangées": "Mezcladas", "L'une après l'autre": "Una tras otra", "Liste de lecture": "Lista de reproducción", "Mode DJ": "Modo DJ", "Sans changement": "Sin cambios", "Cette plage empiète sur une autre plage.": "Esta franja se solapa con otra.", "Le début et la fin sont identiques.": "El inicio y el fin son iguales.", "Durée totale :": "Duración total:", "Code actuel :": "Código actual:", "Code enregistré": "Código guardado", "Effets et listes": "Efectos y listas", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exporta tus efectos y listas a un archivo para guardarlos o compartirlos, e impórtalos en otro teléfono.", "Exporter mes favoris": "Exportar mis favoritos", "Exporter la liste en cours": "Exportar la lista actual", "Exporter mes listes enregistrées": "Exportar mis listas guardadas", "Importer un fichier": "Importar un archivo", "Import terminé.": "Importación terminada.", "Fichier non reconnu.": "Archivo no reconocido.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Diseñada por Claude, una IA, a petición de un humano testarudo que quería un árbol que parpadeara mejor que el de los vecinos.", "Luminosité de l'effet": "Brillo del efecto", "Écoulement": "Flujo", "Filet": "Hilo", "Gouttes": "Gotas", "Épaisseur du filet ou des gouttes": "Grosor del hilo o tamaño de las gotas", "Couleur fixe": "Color fijo", "Fondu entre les couleurs": "Mezcla entre colores", "Respiration (0 = parfaitement fixe)": "Respiración (0 = totalmente fijo)", "Allumer automatiquement au démarrage": "Encender automáticamente al iniciar", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Al abrir la app, el árbol se enciende solo con lo que sonaba antes (lista o modo DJ). Si el horario está activado, él decide.", "Sauvegarde complète": "Copia de seguridad completa", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Un solo archivo con tus efectos, favoritos, listas, horarios, ajustes del DJ y guirnaldas, para cambiar de teléfono o recuperarlo todo tras reinstalar. El código del mando no está incluido.", "Sauvegarder tout": "Guardar todo", "Restaurer une sauvegarde": "Restaurar una copia", "Ça remplace tout : touche encore pour confirmer": "Esto lo reemplaza todo: toca otra vez para confirmar", "Sauvegarde restaurée.": "Copia restaurada.", "Fichier de sauvegarde non reconnu.": "Archivo de copia no reconocido.", "Générateur de GIF": "Generador de GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crea un GIF animado para enviarlo a la app Twinkly.", "Ouvrir le générateur de GIF": "Abrir el generador de GIF", "Lun": "Lun", "Mar": "Mar", "Mer": "Mié", "Jeu": "Jue", "Ven": "Vie", "Sam": "Sáb", "Dim": "Dom", "Dupliquer": "Duplicar", "Du centre vers les côtés": "Del centro hacia los lados", "Des côtés vers le centre": "De los lados hacia el centro", "De haut en bas": "De arriba abajo", "De bas en haut": "De abajo arriba", "De gauche à droite": "De izquierda a derecha", "De droite à gauche": "De derecha a izquierda", "Ambiance rapide": "Ambiente rápido", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Toca un ambiente: el árbol se enciende y la luz gira en bucle durante horas.", "Passer": "Omitir", "Nouvel An": "Año Nuevo", "Halloween": "Halloween", "Fête": "Fiesta", "Aléatoire": "Aleatorio", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "El modo DJ escucha la música con el micrófono del teléfono. Ajusta la sensibilidad:", "Bienvenue dans Sapin Studio": "Bienvenido a Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Busco tus guirnaldas en la red. Este teléfono debe estar conectado a la misma Wi-Fi que las guirnaldas.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Atención: los efectos de luz (relámpagos, estroboscopio, parpadeos rápidos) pueden afectar a personas sensibles a las luces intermitentes o con epilepsia fotosensible.", "J'ai compris, on commence": "Entendido, empecemos", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Los efectos de la familia Música reaccionan al sonido: usan el micrófono del teléfono. Permite el micrófono cuando lo pida y deja la pantalla encendida mientras suena: si la pantalla se apaga, el micrófono se detiene y estos efectos dejan de moverse.", "Journal de l'appli": "Registro de la app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Las paradas inesperadas de la app y las pérdidas de conexión con las guirnaldas, para entender lo que pasó.", "Exporter": "Exportar", "Vider": "Vaciar", "Touche encore pour vider": "Toca otra vez para vaciar", "Aucun événement pour l'instant.": "Ningún evento por ahora.", "Rechercher automatiquement les mises à jour": "Buscar actualizaciones automáticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Al iniciar, como máximo una vez al día, la app lee en GitHub el número de la última versión. No se envía nada tuyo. Es la única conexión a internet de la app.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Al iniciar, como máximo una vez al día, la app lee en GitHub el número de la última versión. No se envía nada tuyo. Puedes desmarcarlo aquí o más tarde en la pestaña Guirnaldas.", "Télécharger": "Descargar", "Eau qui remplit": "Agua que llena", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Los horarios tienen prioridad: la ambiente suena durante una franja y se detiene al terminar.", "Images par seconde envoyées": "Imágenes por segundo enviadas", "Connexion": "Conexión", "Automatismes": "Automatismos", "Sauvegardes": "Copias de seguridad", "Outils et version": "Herramientas y versión", "Scintillements dans": "Destellos en", "des effets": "de los efectos", "Luminosité globale": "Brillo global", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "El brillo nocturno solo se usa con los horarios (modo Noche).", "Tester la fluidité (10 s)": "Probar la fluidez (10 s)", "Largeur des comètes": "Anchura de los cometas", "Largeur de l'ondulation": "Anchura de la onda", "Taille de l'explosion": "Tamaño de la explosión", "Spéciaux": "Especiales", "auto": "auto", "Mesure approximative.": "Medición aproximada.", "Allume d'abord le sapin, puis relance le test.": "Enciende primero el árbol y repite la prueba.", "Mesure en cours :": "Midiendo:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Tanto el teléfono como la red muestran tirones.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "El problema parece venir del teléfono: envía las imágenes de forma irregular.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "El problema parece venir de la red: las guirnaldas responden mal o despacio.", "Tout va bien : l'envoi est régulier.": "Todo bien: el envío es regular.", "Plus longue pause :": "Pausa más larga:", "cadence :": "cadencia:", "images par seconde (objectif": "imágenes por segundo (objetivo", "réponse des guirlandes :": "respuesta de las guirnaldas:", "aucune": "ninguna", "erreurs réseau :": "errores de red:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 por defecto, lo que suelen anunciar las guirnaldas. Más alto rara vez aporta algo y el teléfono trabaja más; más bajo, los movimientos rápidos son menos fluidos. Si el árbol va a tirones, prueba varios valores.", "Compte à rebours automatique le 31 décembre": "Cuenta atrás automática el 31 de diciembre", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "El 31 de diciembre a las 23:59:50, el árbol muestra 10, 9, 8… y termina con los fuegos artificiales a medianoche en punto, aunque estuviera apagado. Después vuelve a lo que hacía. La app debe seguir abierta.", "Effet précédent": "Efecto anterior", "Effet suivant": "Efecto siguiente", "Éteindre dans": "Apagar en", "Lancer": "Iniciar", "Annuler": "Cancelar", "Extinction dans": "Apagado en", "Télécommande avec cette application": "Usar esta app como mando", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Márcalo en el teléfono que hace de mando, no en el que controla el árbol. La app ya no arranca el motor: abre el mando del otro teléfono (la dirección y el código aparecen en su bloque Mando a distancia), y los botones de la notificación controlan ese mismo teléfono.", "Adresse, ex. http://192.168.1.20:8170": "Dirección, p. ej. http://192.168.1.20:8170", "Utiliser": "Usar", "Disponible seulement dans l'appli Android.": "Solo disponible en la app de Android.", "Écris l'adresse et le code à 4 chiffres.": "Escribe la dirección y el código de 4 cifras.", "Du centre vers le haut et le bas": "Del centro hacia arriba y abajo", "Du haut et du bas vers le centre": "Desde arriba y abajo hacia el centro", "Bords adoucis": "Bordes suaves", "Le mouvement glisse d'une LED à l'autre au lieu de sauter.": "El movimiento se desliza de un LED a otro en vez de saltar.", "images irrégulières :": "imágenes irregulares:", "Magie 3D": "Magia 3D", "Dragon de lumière": "Dragón de luz", "Planètes": "Planetas", "Portail magique": "Portal mágico", "Phénix": "Fénix", "Baguette magique": "Varita mágica", "Étoile du sommet": "Estrella de la punta", "Givre magique": "Escarcha mágica", "Ballet de fées": "Ballet de hadas", "Ruban enchanté": "Cinta encantada", "Toile de lumière": "Telaraña de luz", "Tour de lumière": "Torre de luz", "Manège enchanté": "Tiovivo encantado", "Nombre de dragons": "Número de dragones", "Longueur du dragon": "Longitud del dragón", "Nombre de planètes": "Número de planetas", "Taille des planètes": "Tamaño de los planetas", "Épaisseur de l'anneau": "Grosor del anillo", "Taille du point lumineux": "Tamaño del punto de luz", "Nombre de cristaux": "Número de cristales", "Nombre de brins": "Número de hilos", "Nombre de chevaux": "Número de caballos", "Taille des chevaux": "Tamaño de los caballos", "Intensité des couleurs": "Intensidad de los colores", "Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.": "Quita el blanco oculto en los colores pálidos, solo en el árbol. El blanco puro sigue siendo blanco.", "Train de Noël": "Tren de Navidad", "Essaim d'étoiles": "Enjambre de estrellas", "Longueur du train": "Longitud del tren", "Cadence automatique, réglée sur tes guirlandes :": "Cadencia automática, ajustada a tus guirnaldas:", "images par seconde": "imágenes por segundo", "envoi en un seul bloc :": "envío en un solo bloque:", "oui": "sí", "non": "no", "Mode d'envoi (pour comparer)": "Modo de envío (para comparar)", "A · Petites pauses": "A · Pequeñas pausas", "B · Une guirlande après l'autre": "B · Una guirnalda tras otra", "C · Tout d'un bloc": "C · Todo en un bloque", "envoi rapide : actif": "envío rápido: activo", "envoi rapide : inactif": "envío rápido: inactivo", "morceau le plus en retard :": "parte más retrasada:", "Spectacle dans le sapin": "Espectáculo guardado en el árbol", "Les guirlandes gardent tes effets en petites boucles et les jouent toutes seules, sans téléphone ni Wi-Fi.": "Las guirnaldas guardan tus efectos en bucles cortos y los reproducen solas, sin teléfono ni Wi-Fi.", "Enregistrer dans le sapin": "Guardar en el árbol", "Lancer le spectacle": "Iniciar el espectáculo", "Revenir au direct": "Volver al directo", "L'effet en cours": "El efecto actual", "Boucle (secondes)": "Bucle (segundos)", "Joue pendant (secondes)": "Dura (segundos)", "Boucles :": "Bucles:", "Le spectacle est dans le sapin, tu peux fermer l'appli.": "El espectáculo está en el árbol, puedes cerrar la app.", "Le spectacle joue, tu peux fermer l'appli.": "El espectáculo está en marcha, puedes cerrar la app.", "Il faut vider la mémoire des guirlandes. Les effets mis par l'appli Twinkly seront effacés aussi.": "Hay que vaciar la memoria de las guirnaldas. Los efectos de la app Twinkly también se borrarán.", "Tout effacer et enregistrer": "Borrar todo y guardar", "Arrêter le spectacle": "Detener el espectáculo", "Effacer la mémoire": "Borrar la memoria", "Efface aussi les effets Twinkly : appuie encore": "Borra también los efectos Twinkly: pulsa otra vez", "Le spectacle est arrêté, il reste dans la mémoire.": "El espectáculo está detenido, sigue en la memoria.", "La mémoire des guirlandes est vide.": "La memoria de las guirnaldas está vacía.", "Fermer complètement l'appli": "Cerrar la app por completo", "Appuie encore pour tout fermer": "Pulsa otra vez para cerrar todo", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer.": "Detiene todo, como «Forzar detención»: motor, notificación y horarios. Un espectáculo guardado en el árbol sigue en marcha.", "Transition vers le suivant": "Transición al siguiente", "Durée (s)": "Duración (s)", "Même transition partout": "Misma transición en todos", "Une transition prend une des 30 places.": "Una transición ocupa una de las 30 plazas.", "Places :": "Plazas:", "Cyclone": "Ciclón", "Nébuleuse": "Nebulosa", "Scanner holographique": "Escáner holográfico", "Volcan": "Volcán", "Éclipse": "Eclipse", "Cheveux d'ange": "Cabello de ángel", "Sentier d'étoiles": "Sendero de estrellas", "Guirlande torsadée": "Guirnalda trenzada", "Coup de minuit": "Campanadas de medianoche", "Bouquet final": "Gran final", "Cœur de lave": "Corazón de lava", "Pluie rebondissante": "Lluvia que rebota", "Largeur du tourbillon": "Ancho del remolino", "Taille des nuages": "Tamaño de las nubes", "Épaisseur du plan": "Grosor del plano", "Nombre de coulées": "Número de coladas", "Taille des projections": "Tamaño de las proyecciones", "Taille de la lune": "Tamaño de la luna", "Nombre de fils": "Número de hilos", "Épaisseur des fils": "Grosor de los hilos", "Largeur du sentier": "Ancho del sendero", "Largeur de la guirlande": "Ancho de la guirnalda", "Largeur de l'onde": "Ancho de la onda", "Quantité de braises": "Cantidad de brasas", "Quantité de gouttes": "Cantidad de gotas", "Taille des gouttes": "Tamaño de las gotas", "Nombre de boules": "Número de bolas", "Effets du spectacle": "Efectos del espectáculo", "✏️ Renommer": "✏️ Renombrar", "Valider": "Aceptar", "Plus de choix": "Más opciones", "Technique": "Técnico", "boucle": "bucle", "joue": "dura", "Créer une liste au hasard": "Crear una lista al azar", "💾 Enregistrer cette liste": "💾 Guardar esta lista", "Liste au hasard": "Lista al azar", "Mâchoires": "Mandíbulas", "Quart de tour": "Cuarto de vuelta", "Moitié-moitié": "Mitad y mitad", "Flèches géantes": "Flechas gigantes", "Étoile tournante": "Estrella giratoria", "Nombre de dents": "Número de dientes", "Taille des dents": "Tamaño de los dientes", "Largeur de l'éclat": "Ancho del destello", "Hauteur des pointes": "Altura de las puntas", "Largeur des branches": "Ancho de los brazos", "Sablier lumineux": "Reloj de arena luminoso", "Rencontre des spirales": "Encuentro de espirales", "Coffre-fort": "Caja fuerte", "Cathédrale de lumière": "Catedral de luz", "Tressage géant": "Trenza gigante", "Tourbillon montant": "Remolino ascendente", "Couronnes tournantes": "Coronas giratorias", "Torsion géante": "Torsión gigante", "Quantité de grains": "Cantidad de granos", "Taille des grains": "Tamaño de los granos", "Inclinaison": "Inclinación", "Enroulement": "Enrollado", "Vitesse des anneaux": "Velocidad de los anillos", "Nombre de piliers": "Número de pilares", "Épaisseur des piliers": "Grosor de los pilares", "Nombre de rubans": "Número de cintas", "Nombre de vagues": "Número de olas", "Nombre de couronnes": "Número de coronas", "Force de la torsion": "Fuerza de la torsión", "Effets musicaux": "Efectos musicales", "✓ Effets musicaux": "✓ Efectos musicales", "✓ Tous": "✓ Todos", "Effets où le DJ pioche": "Efectos entre los que elige el DJ", "🎲 Spectacle au hasard": "🎲 Espectáculo al azar", "Pioche dans tes effets enregistrés, sans dépasser la durée maximum ni la mémoire des guirlandes.": "Elige entre tus efectos guardados, sin superar la duración máxima ni la memoria de las guirnaldas.", "Durée maximum (minutes)": "Duración máxima (minutos)", "Créer le spectacle": "Crear el espectáculo", "Remplace la liste actuelle : appuie encore": "Reemplaza la lista actual: pulsa otra vez", "choisi": "elegido", "Ajusté pour finir l'effet, sans le couper au milieu.": "Ajustado para terminar el efecto, sin cortarlo a la mitad.", "Mémoire des guirlandes :": "Memoria de las guirnaldas:", "maximum inconnu (connecte les guirlandes)": "máximo desconocido (conecta las guirnaldas)", "Spectacle au hasard prêt. Vérifie la liste, puis enregistre-la dans le sapin.": "Espectáculo al azar listo. Revisa la lista y guárdala en el árbol.", "Fusée": "Cohete", "Pendule géant": "Péndulo gigante", "Ressort": "Muelle", "Course-poursuite": "Persecución", "Marée": "Marea", "Avalanche": "Avalancha", "Coups de pinceau": "Pinceladas", "Taille de la flamme": "Tamaño de la llama", "Taille de la masse": "Tamaño de la masa", "Force de l'écrasement": "Fuerza del aplastamiento", "Longueur des blocs": "Longitud de los bloques", "Force de la houle": "Fuerza del oleaje", "Largeur du pinceau": "Ancho del pincel", "Jouer": "Reproducir", "Transitions": "Transiciones", "images": "imágenes", "Le maximum": "El máximo", "Un nombre précis": "Un número exacto", "Combien ?": "¿Cuántos?", "Mémoire et limites": "Memoria y límites", "Films maximum": "Máximo de películas", "Mémoire utilisée": "Memoria usada", "Mesurer la mémoire": "Medir la memoria", "Oublier la mesure": "Olvidar la medida", "Efface toute la mémoire : appuie encore": "Borra toda la memoria: pulsa otra vez", "Oublier : appuie encore": "Olvidar: pulsa otra vez", "Cherche combien de films et d'images chaque guirlande accepte vraiment. Toute la mémoire est effacée ; ta liste d'effets reste ici. Compte quelques minutes.": "Busca cuántas películas e imágenes acepta de verdad cada guirnalda. Se borra toda la memoria; tu lista de efectos se queda aquí. Cuenta unos minutos.", "Échec :": "Error:", "Garder ce qui est passé et le jouer": "Guardar lo que pasó y reproducirlo", "Mo": "MB", "Films :": "Películas:", "pas encore mesuré": "aún sin medir", "Une transition prend un film.": "Una transición ocupa una película.", "Un tour complet :": "Una vuelta completa:", "Trop de films : enlève un effet ou une transition.": "Demasiadas películas: quita un efecto o una transición.", "Trop lourd : raccourcis des boucles ou enlève un effet.": "Demasiado pesado: acorta bucles o quita un efecto.", "films :": "películas:", "ou plus": "o más", "liste de lecture :": "lista de reproducción:", "poids :": "peso:", "au moins": "al menos", "annoncé :": "anunciado:", "les films acceptés se lancent bien": "las películas aceptadas se inician bien", "la guirlande n'a pas confirmé qu'elle joue les films": "la guirnalda no confirmó que reproduce las películas", "Nombre de films constaté pendant un envoi raté.": "Número de películas visto en un envío fallido.", "Pas encore mesuré : le nombre de films est réglé sur une valeur d'essai.": "Aún sin medir: el número de películas tiene un valor de prueba.", "Spectacle au hasard prêt (# sur # effets enregistrés).": "Espectáculo al azar listo (# de # efectos guardados).", "Tu en voulais #, il faut enregistrer plus d'effets.": "Querías #: guarda más efectos.", "Boucles raccourcies à # s pour en faire tenir plus.": "Bucles acortados a # s para que quepan más.", "Ce qui bloque : le nombre de films.": "Lo que limita: el número de películas.", "Ce qui bloque : la mémoire. Des boucles plus courtes en feraient tenir plus.": "Lo que limita: la memoria. Con bucles más cortos cabrían más.", "Ce qui bloque : la durée maximum.": "Lo que limita: la duración máxima.", "Vérifie la liste, puis enregistre-la dans le sapin.": "Revisa la lista y guárdala en el árbol.", "# films demandés, la limite est # : enlève un effet ou une transition": "# películas pedidas, el límite es #: quita un efecto o una transición", "les boucles font # s, les guirlandes en gardent # s": "los bucles duran # s, las guirnaldas guardan # s", "Envoi du film # sur #": "Enviando película # de #", "Les # films sont passés, mais la guirlande ne prend que # films dans sa liste de lecture.": "Las # películas pasaron, pero la guirnalda solo acepta # en su lista.", "# films sur # sont passés.": "Pasaron # películas de #.", "refus de la guirlande, code #": "rechazado por la guirnalda, código #", "refus de la guirlande, HTTP #": "rechazado por la guirnalda, HTTP #", "film refusé, code #": "película rechazada, código #", "la guirlande a coupé l'envoi": "la guirnalda cortó el envío", "la guirlande refuse même un tout petit film": "la guirnalda rechaza incluso una película diminuta", "la guirlande refuse la liste de lecture": "la guirnalda rechaza la lista de reproducción", "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie.": "El Wi-Fi se cortó o la guirnalda ya no responde: inténtalo de nuevo.", "Même un tout petit film est refusé : c'est le nombre de films qui bloque.": "Incluso una película diminuta se rechaza: lo que limita es el número de películas.", "L'appli retient # films maximum.": "La app usará # películas como máximo.", "La mémoire est pleine : un petit film passe encore, c'est le poids qui bloque.": "La memoria está llena: una película pequeña aún cabe, lo que limita es el peso.", "Nombre de films : # passés": "Número de películas: # aceptadas", "Longueur de la liste de lecture": "Longitud de la lista de reproducción", "Poids des images : # passées": "Peso de las imágenes: # aceptadas", "Mesure terminée. Le spectacle est à renvoyer dans le sapin.": "Medición terminada. Vuelve a guardar el espectáculo en el árbol.", "Le spectacle joue avec les films passés, tu peux fermer l'appli.": "El espectáculo suena con las películas que pasaron, puedes cerrar la app.", "aucun effet ne tient dans cette durée ou cette mémoire": "ningún efecto cabe en esta duración o esta memoria", "Films joués à la suite": "Películas seguidas", "Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.": "Borra toda la memoria de las guirnaldas; tu lista de efectos se queda aquí. Cuenta unos minutos.", "# effets, # s sur #": "# efectos, # s de #", "# effet, # s sur #": "# efecto, # s de #", "# effets, # s": "# efectos, # s", "# effet, # s": "# efecto, # s", "# films sur #, # s sur #": "# películas de #, # s de #", "# film sur #, # s sur #": "# película de #, # s de #", "# films sur #, # s": "# películas de #, # s", "# film sur #, # s": "# película de #, # s", "Ton sapin peut jouer # films à la suite, # s au total.": "Tu árbol puede reproducir # películas seguidas, # s en total.", "Pas encore mesuré.": "Aún sin medir.", "Les # films sont passés, mais la guirlande n'en joue que # à la suite.": "Las # películas pasaron, pero la guirnalda solo reproduce # seguidas.", "Films joués à la suite : essai avec #": "Películas seguidas: probando #", "Favori": "Favorito", "Favori musique": "Favorito de música", "Listes": "Listas", "Spectacle": "Espectáculo", "Essais": "Pruebas", "Choisir": "Elegir", "Régler": "Ajustar", "Mouvement": "Movimiento", "Calques": "Capas", "Superpose jusqu'à trois effets.": "Superpón hasta tres efectos.", "Tu choisis l'effet du calque #": "Eliges el efecto de la capa #", "Allumer le sapin": "Encender el árbol", "● Allumé · arrêter": "● Encendido · parar", "✨ Ambiance": "✨ Ambiente", "Ambiance": "Ambiente", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.": "⭐ Favoritos: efectos generales · 🎵 Favoritos de música: efectos reservados a los ambientes musicales. Ambos sirven también en las listas al azar y el modo DJ.", "Style du hasard": "Estilo del azar", "Un seul effet au hasard": "Un solo efecto al azar", "Effets de la liste": "Efectos de la lista", "Modifier la liste": "Modificar la lista", "Enregistrer": "Guardar", "Le sapin garde le spectacle en mémoire et le joue tout seul, sans téléphone ni Wi-Fi.": "El árbol guarda el espectáculo en su memoria y lo reproduce solo, sin teléfono ni Wi-Fi.", "La liste": "La lista", "Régler tous les effets": "Ajustar todos los efectos", "Appliquer à tous": "Aplicar a todos", "Ne pas changer": "No cambiar", "Réglages fins": "Ajustes finos", "Minuterie du sapin": "Temporizador del árbol", "Allumer et éteindre tous les jours": "Encender y apagar todos los días", "Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).": "Funciona incluso con la app cerrada, para el espectáculo. En directo, usa mejor los horarios (pestaña Ajustes).", "La minuterie est réglée dans le sapin.": "El temporizador está puesto en el árbol.", "La minuterie du sapin est arrêtée.": "El temporizador del árbol está apagado.", "choisis deux heures différentes": "elige dos horas distintas", "la guirlande n'a pas gardé la minuterie": "la guirnalda no guardó el temporizador", "Un spectacle": "Un espectáculo", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Réglages.": "Al iniciar, como mucho una vez al día, la app lee en GitHub el número de la última versión. No se envía nada tuyo. Puedes desmarcarlo aquí o más tarde en la pestaña Ajustes.", "Costumes de Noël": "Disfraces de Navidad", "Pull de Noël": "Jersey navideño", "Gyroscope": "Giroscopio", "Sucette géante": "Piruleta gigante", "Sapin enneigé": "Árbol nevado", "Bougie géante": "Vela gigante", "Largeur de la ceinture": "Ancho del cinturón", "Nombre de motifs": "Número de motivos", "Hauteur des rangs": "Altura de las filas", "Hauteur de la flamme": "Altura de la llama", "Largeur des anneaux": "Ancho de los anillos", "Largeur des bandes": "Ancho de las bandas", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.": "Detiene todo, como «Forzar detención»: motor, notificación y horarios. Un espectáculo guardado en el árbol sigue; usa el temporizador del árbol para darle un horario.", "1. Les effets": "1. Los efectos", "2. L'envoi": "2. El envío", "# films sur #": "# películas de #", "# film sur #": "# película de #", "Sans transitions, il en tiendrait plus.": "Sin transiciones cabrían más.", "En direct": "En directo", "Dans le sapin": "En el árbol", "Joué par le téléphone : l'appli doit rester ouverte.": "Lo reproduce el teléfono: la app debe seguir abierta.", "Joué par le sapin tout seul : tu peux fermer l'appli.": "Lo reproduce el árbol solo: puedes cerrar la app.", "Lancer depuis le téléphone": "Iniciar desde el teléfono", "Lancer dans le sapin": "Iniciar en el árbol", "Le sapin joue son spectacle": "El árbol reproduce su espectáculo", "Aucune guirlande : touche ici pour la chercher ›": "Ninguna guirnalda: toca aquí para buscarla ›", "Mes spectacles": "Mis espectáculos", "Nom du spectacle": "Nombre del espectáculo", "Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.": "Guarda la lista de abajo en la app, sin enviarla al árbol. Un nombre ya usado se reemplaza.", "✓ Affiché": "✓ Mostrado", "Ouvrir": "Abrir", "Remplace la liste : appuie encore": "Reemplaza la lista: pulsa otra vez", "Supprimer ?": "¿Eliminar?", "Aucun spectacle enregistré.": "Ningún espectáculo guardado.", "Spectacle #": "Espectáculo #", "# effets": "# efectos", "# effet": "# efecto", "Sapin pompette": "Árbol achispado", "Mèche allumée": "Mecha encendida", "Force du tangage": "Fuerza del balanceo", "Grosseur de la mèche": "Grosor de la mecha", "Sapinova, le jeu": "Sapinova, el juego", "🎮 Jouer à Sapinova": "🎮 Jugar a Sapinova", "Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.": "Cuando el árbol está en directo, reacciona a tu partida. Si no, Sapin Studio se cierra para dejar sitio al juego.", "C'est toi ou c'est mes LED qui chauffent ?": "¿Eres tú o se me calientan los LED?", "Je perds mes aiguilles pour toi.": "Pierdo las agujas por ti.", "Toutes mes lumières, et je ne brille que pour toi.": "Tantas luces, y solo brillo para ti.", "Reste, je suis libre jusqu'à l'Épiphanie.": "Quédate, estoy libre hasta Reyes.", "Bon, on joue ?": "Bueno, ¿jugamos?", "Enregistrer l'effet en cours": "Guardar el efecto actual", "Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.": "Elige entre Mis efectos (al menos un efecto guardado), sin superar la duración máxima ni la memoria de las guirnaldas.", "💾 Enregistrer l'effet affiché": "💾 Guardar el efecto mostrado", "💾 Enregistrer l'effet en cours de lecture": "💾 Guardar el efecto en reproducción", "💾 Enregistrer l'effet que je règle": "💾 Guardar el efecto que ajusto", "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.": "Nada por ahora. Toca 💾 arriba, junto al nombre del efecto.", "Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.": "Añade el efecto actual o los de Mis efectos. Para guardar uno, toca 💾 arriba.", "garde d'abord des effets avec 💾, en haut. Les effets musicaux ne comptent pas": "guarda antes efectos con 💾, arriba. Los efectos musicales no cuentan"}, "de": {"Bandes de couleurs": "Farbbänder", "Spirale": "Spirale", "Phare tournant": "Drehleuchte", "Anneaux du centre": "Ringe aus der Mitte", "Vague qui remplit": "Füllende Welle", "Grosse vague": "Große Welle", "Dégradé qui défile": "Laufender Farbverlauf", "Respiration": "Atmung", "Rideau de scène": "Bühnenvorhang", "Guirlandes empilées": "Gestapelte Lichterketten", "Plasma": "Plasma", "Scintillements": "Funkeln", "Cascade scintillante": "Funkelnde Kaskade", "Neige": "Schnee", "Congère de neige": "Schneewehe", "Illumination du sapin": "Baumbeleuchtung", "Bougies": "Kerzen", "Feu": "Feuer", "Feux d'artifice": "Feuerwerk", "Compte à rebours": "Countdown", "Poussière de fée": "Feenstaub", "Lucioles": "Glühwürmchen", "Tornade enchantée": "Verzauberter Wirbelsturm", "Double hélice": "Doppelhelix", "Comètes magiques": "Magische Kometen", "Papillon": "Schmetterling", "Vitrail": "Buntglasfenster", "Lampe à lave": "Lavalampe", "Onde de choc": "Schockwelle", "Aurore boréale": "Polarlicht", "Galaxie": "Galaxie", "Kaléidoscope": "Kaleidoskop", "Éclairs": "Blitze", "Pluie de météores": "Meteoritenregen", "Bulle voyageuse": "Wandernde Blase", "Bulles qui éclatent": "Platzende Blasen", "Cœurs qui montent": "Aufsteigende Herzen", "Cœur battant": "Schlagendes Herz", "Citrouilles": "Kürbisse", "Chauves-souris": "Fledermäuse", "Fantômes": "Geister", "Feuilles d'automne": "Herbstblätter", "Confettis": "Konfetti", "Ballons": "Luftballons", "Gâteau d'anniversaire": "Geburtstagstorte", "Fusées de fête": "Partyraketen", "Boule disco": "Discokugel", "Égaliseur": "Equalizer", "Ola du stade": "Stadionwelle", "Océan": "Ozean", "Fleurs qui éclosent": "Aufblühende Blumen", "Sucre d'orge": "Zuckerstange", "Cadeaux": "Geschenke", "Lames tournantes": "Drehende Klingen", "Gyroscope fou": "Verrücktes Gyroskop", "Damier 3D": "3D-Schachbrett", "Culbuto": "Stehaufmännchen", "Balles rebondissantes": "Hüpfende Bälle", "Tremblement de terre": "Erdbeben", "Machine à laver": "Waschmaschine", "Big bang": "Urknall", "Trou noir": "Schwarzes Loch", "Glitch": "Glitch", "Ascenseurs fous": "Verrückte Aufzüge", "Gelée tremblotante": "Wackelpudding", "Laser éventail": "Laser-Fächer", "Laser balayage": "Laser-Sweep", "Lasers croisés": "Gekreuzte Laser", "Laser show": "Lasershow", "Pluie de lasers": "Laserregen", "Projecteurs": "Scheinwerfer", "Basses": "Bass", "Bandes en sens inverse": "Gegenläufige Bänder", "Spirales contraires": "Gegenläufige Spiralen", "Petits serpents": "Kleine Schlangen", "Pluie numérique": "Digitaler Regen", "Ping-pong de lumière": "Licht-Pingpong", "Boule à facettes": "Spiegelkugel", "Stroboscope": "Stroboskop", "Tunnel de lumière": "Lichttunnel", "Spectre musical": "Musikspektrum", "Pulsations": "Pulsieren", "Flash au rythme": "Blitz im Takt", "Niveau de volume": "Lautstärkepegel", "Formes": "Formen", "Noël": "Weihnachten", "Magie": "Magie", "Fêtes & saisons": "Feste & Jahreszeiten", "Déjantés 3D": "Verrücktes 3D", "Boîte de nuit": "Nachtclub", "Musique": "Musik", "Bas vers haut": "Von unten nach oben", "Haut vers bas": "Von oben nach unten", "Gauche vers droite": "Von links nach rechts", "Droite vers gauche": "Von rechts nach links", "Arrière vers avant": "Von hinten nach vorn", "Avant vers arrière": "Von vorn nach hinten", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Von der Mitte nach außen", "Autour du sapin": "Um den Baum", "Fondu": "Überblendung", "Balayage vers le haut": "Wischen nach oben", "Balayage vers le bas": "Wischen nach unten", "Balayage gauche-droite": "Wischen links-rechts", "Balayage arrière-avant": "Wischen hinten-vorn", "Spirale magique": "Magische Spirale", "Depuis le centre": "Von der Mitte aus", "Étincelles magiques": "Magische Funken", "Passage par le noir": "Über Schwarz", "Éclair blanc": "Weißer Blitz", "Pixels aléatoires": "Zufällige Pixel", "Aucune": "Keine", "En bas": "Unten", "Au centre": "In der Mitte", "En haut": "Oben", "À gauche": "Links", "À droite": "Rechts", "En bas et en haut": "Unten und oben", "Les deux coins du bas": "Die beiden unteren Ecken", "Ajouter la lumière": "Licht addieren", "Poser par-dessus": "Darüberlegen", "Luminosité au rythme": "Helligkeit im Takt", "Vitesse selon le volume": "Tempo nach Lautstärke", "Luminosité et vitesse": "Helligkeit und Tempo", "Anneaux à chaque temps fort": "Ringe bei jedem Beat", "Calme la torsion": "Beruhigt die Verdrehung", "Densité des boules": "Dichte der Kugeln", "Douceur du bord": "Weichheit des Rands", "Durée de chaque éclair": "Dauer jedes Blitzes", "Envergure": "Spannweite", "Faisceaux par source": "Strahlen pro Quelle", "Fondu entre les bandes": "Überblendung zwischen den Bändern", "Force des secousses": "Stärke der Erschütterungen", "Hauteur de la lumière": "Höhe des Lichts", "Hauteur des colonnes": "Höhe der Spalten", "Hauteur des flammes": "Höhe der Flammen", "Hauteur du rideau": "Höhe des Vorhangs", "Hauteur maximale": "Maximale Höhe", "Largeur de la ola": "Breite der Welle", "Largeur de la vague": "Breite der Welle", "Largeur des anneaux (100 = collés)": "Breite der Ringe (100 = Kante an Kante)", "Largeur des bandes (100 = collées)": "Breite der Bänder (100 = Kante an Kante)", "Largeur des bras": "Breite der Arme", "Largeur des couleurs": "Breite der Farben", "Largeur des faisceaux": "Breite der Strahlen", "Largeur des faisceaux (100 = collés)": "Breite der Strahlen (100 = Kante an Kante)", "Largeur des flammes": "Breite der Flammen", "Largeur des pixels": "Breite der Pixel", "Largeurs qui changent au hasard": "Zufällig wechselnde Breiten", "Longueur de la cascade": "Länge der Kaskade", "Longueur de la traîne": "Länge des Schweifs", "Longueur de la traînée": "Länge des Schweifs", "Longueur des serpents": "Länge der Schlangen", "Longueur des traits": "Länge der Striche", "Longueur des traînées": "Länge der Schweife", "Nombre d'anneaux": "Anzahl der Ringe", "Nombre d'explosions": "Anzahl der Explosionen", "Nombre d'étages": "Anzahl der Etagen", "Nombre de balles": "Anzahl der Bälle", "Nombre de ballons": "Anzahl der Ballons", "Nombre de bandes": "Anzahl der Streifen", "Nombre de bougies": "Anzahl der Kerzen", "Nombre de branches": "Anzahl der Zweige", "Nombre de bras": "Anzahl der Arme", "Nombre de bulles": "Anzahl der Blasen", "Nombre de cadeaux": "Anzahl der Geschenke", "Nombre de cercles": "Anzahl der Kreise", "Nombre de chauves-souris": "Anzahl der Fledermäuse", "Nombre de citrouilles": "Anzahl der Kürbisse", "Nombre de colonnes": "Anzahl der Spalten", "Nombre de comètes": "Anzahl der Kometen", "Nombre de couleurs en rond": "Anzahl der Farben im Kreis", "Nombre de couloirs": "Anzahl der Bahnen", "Nombre de cœurs": "Anzahl der Herzen", "Nombre de disques": "Anzahl der Scheiben", "Nombre de faisceaux": "Anzahl der Strahlen", "Nombre de fantômes": "Anzahl der Geister", "Nombre de feuilles": "Anzahl der Blätter", "Nombre de fleurs": "Anzahl der Blumen", "Nombre de flocons": "Anzahl der Flocken", "Nombre de fusées": "Anzahl der Raketen", "Nombre de fées": "Anzahl der Feen", "Nombre de lames": "Anzahl der Blätter", "Nombre de lucioles": "Anzahl der Glühwürmchen", "Nombre de morceaux": "Anzahl der Stücke", "Nombre de météores": "Anzahl der Meteore", "Nombre de projecteurs": "Anzahl der Scheinwerfer", "Nombre de quartiers": "Anzahl der Segmente", "Nombre de serpents": "Anzahl der Schlangen", "Nombre de torsades": "Anzahl der Windungen", "Nombre de tours": "Anzahl der Umdrehungen", "Nombre de tranches": "Anzahl der Scheiben", "Part de facettes allumées": "Anteil beleuchteter Facetten", "Profondeur (100 = jusqu'au noir)": "Tiefe (100 = bis Schwarz)", "Quantité d'éclats": "Menge der Funken", "Quantité d'étoiles": "Menge der Sterne", "Quantité de confettis": "Menge des Konfettis", "Quantité de traits": "Menge der Striche", "Rythme des éclairs": "Rhythmus der Blitze", "Scintillement des boules": "Funkeln der Kugeln", "Taille de la bulle": "Größe der Blase", "Taille de la galaxie": "Größe der Galaxie", "Taille des ailes": "Größe der Flügel", "Taille des balles": "Größe der Bälle", "Taille des ballons": "Größe der Ballons", "Taille des boules": "Größe der Kugeln", "Taille des bulles": "Größe der Blasen", "Taille des cadeaux": "Größe der Geschenke", "Taille des cases": "Größe der Felder", "Taille des chiffres": "Größe der Ziffern", "Taille des citrouilles": "Größe der Kürbisse", "Taille des confettis": "Größe des Konfettis", "Taille des couches": "Größe der Schichten", "Taille des cœurs": "Größe der Herzen", "Taille des explosions": "Größe der Explosionen", "Taille des facettes": "Größe der Facetten", "Taille des fantômes": "Größe der Geister", "Taille des feuilles": "Größe der Blätter", "Taille des flammes": "Größe der Flammen", "Taille des flocons": "Größe der Flocken", "Taille des gerbes": "Größe der Garben", "Taille des lucioles": "Größe der Glühwürmchen", "Taille des motifs": "Größe der Muster", "Taille des météores": "Größe der Meteore", "Taille des points": "Größe der Punkte", "Taille des ronds": "Größe der Kreise", "Taille des taches": "Größe der Flecken", "Taille des vagues": "Größe der Wellen", "Taille des zones qui flashent": "Größe der blitzenden Bereiche", "Taille des étoiles": "Größe der Sterne", "Taille du cœur": "Größe des Kerns", "Taille du gâteau": "Größe der Torte", "Torsion": "Verdrehung", "Écart des spirales": "Abstand der Spiralen", "Écart entre les bandes": "Abstand zwischen den Bändern", "Écart entre les tours": "Abstand zwischen den Windungen", "Épaisseur de l'onde": "Dicke der Welle", "Épaisseur de l'éclair": "Dicke des Blitzes", "Épaisseur des anneaux": "Dicke der Ringe", "Épaisseur des brins": "Dicke der Fäden", "Épaisseur des cercles": "Dicke der Kreise", "Épaisseur des disques": "Dicke der Scheiben", "Épaisseur des joints noirs": "Dicke der schwarzen Fugen", "Épaisseur des lames": "Dicke der Klingen", "Épaisseur des ondes": "Dicke der Wellen", "Allumer sur le sapin": "Auf dem Baum einschalten", "● Allumé sur le sapin (toucher pour arrêter)": "● Auf dem Baum an (zum Stoppen tippen)", "Calques (effets superposés)": "Ebenen (übereinanderliegende Effekte)", "Mélange": "Mischung", "Retirer": "Entfernen", "Effet": "Effekt", "Couleurs": "Farben", "Autre": "Andere", "Supprimer": "Löschen", "Supprimer cette couleur": "Diese Farbe löschen", "Couleur sur mesure": "Eigene Farbe", "Plus ou moins de blanc": "Mehr oder weniger Weiß", "Tout en arc-en-ciel": "Alles in Regenbogenfarben", "Réglages": "Einstellungen", "🎲 Aléatoire pour cet effet": "🎲 Zufall für diesen Effekt", "Point de départ": "Startpunkt", "Orientation": "Richtung", "Fond (derrière l'effet)": "Hintergrund (hinter dem Effekt)", "Couleur des scintillements": "Farbe des Funkelns", "Garder cet effet": "Diesen Effekt behalten", "⭐ Enregistrer": "⭐ Speichern", "Effets où le hasard pioche": "Effekte, aus denen der Zufall wählt", "Tous": "Alle", "Aucun": "Keine", "Choisir effet par effet": "Effekt für Effekt wählen", "Style": "Stil", "Calques par effet": "Ebenen pro Effekt", "🎲 Un effet au hasard": "🎲 Ein zufälliger Effekt", "Créer un spectacle au hasard": "Zufällige Show erstellen", "Nombre d'effets": "Anzahl der Effekte", "Durées automatiques": "Automatische Dauer", "Secondes par effet": "Sekunden pro Effekt", "Créer et lancer": "Erstellen und starten", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Ersetzt die aktuelle Wiedergabeliste. Die Dauer jedes Effekts schwankt um den gewählten Wert.", "💾 Enregistrer ce spectacle": "💾 Diese Show speichern", "Mode DJ automatique": "Automatischer DJ-Modus", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Gruppen, aus denen der DJ wählt (keine = alle Effekte):", "Le sapin écoute la musique": "Der Baum hört die Musik", "🎤 Écouter la musique": "🎤 Musik hören", "■ Arrêter l’écoute": "■ Hören beenden", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "Das Telefon hört per Mikrofon zu: leg es neben den Lautsprecher. Lass diese Seite offen und den Bildschirm an. Die Effekte der Familie „Musik“ folgen dem Rhythmus; ohne Mikrofon spielen sie einen Beispielrhythmus.", "Sensibilité": "Empfindlichkeit", "Tous les effets": "Alle Effekte", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "„Alle Effekte“: Licht und/oder Tempo jedes beliebigen Effekts folgt der Musik.", "Mes effets enregistrés": "Meine gespeicherten Effekte", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoriten: allgemeine Effekte · 🎵 Musik-Favoriten: Effekte für Musikstimmungen. Beide Auswahlen stehen im Zufall und im DJ-Modus zur Verfügung.", "⏮ Précédent": "⏮ Zurück", "▶ Lancer": "▶ Start", "Suivant ⏭": "Weiter ⏭", "En boucle": "Wiederholen", "Stop": "Stopp", "💾 Enregistrer l'effet en cours": "💾 Aktuellen Effekt speichern", "Durée (secondes)": "Dauer (Sekunden)", "Ajouter l'effet en cours": "Aktuellen Effekt hinzufügen", "Même durée pour tous": "Gleiche Dauer für alle", "Appliquer": "Anwenden", "🔀 Mélanger la liste": "🔀 Liste mischen", "🎲 Transitions au hasard": "🎲 Zufällige Übergänge", "💾 Enregistrer la liste": "💾 Liste speichern", "Mes listes enregistrées": "Meine gespeicherten Listen", "Les effets de la liste": "Die Effekte der Liste", "Chercher mes guirlandes": "Meine Lichterketten suchen", "Ajouter": "Hinzufügen", "Luminosité": "Helligkeit", "Inverser haut et bas": "Oben und unten vertauschen", "Inverser avant et arrière": "Vorne und hinten vertauschen", "Diagnostic": "Diagnose", "Effets": "Effekte", "Hasard": "Zufall", "Mes effets": "Meine Effekte", "Liste": "Liste", "Guirlandes": "Lichterketten", "Nom de la liste": "Name der Liste", "ou adresse IP": "oder IP-Adresse", "+ Calque": "+ Ebene", "+ Liste": "+ Liste", "Accélérations sur les basses": "Beschleunigungen bei Bässen", "Ambiance : calme ← → dynamique": "Stimmung: ruhig ← → lebhaft", "Aucun effet dans cette sélection.": "Kein Effekt in dieser Auswahl.", "Aucune liste enregistrée.": "Keine gespeicherte Liste.", "Changements de couleurs sur les drops": "Farbwechsel bei Drops", "Choisis au moins un effet.": "Wähle mindestens einen Effekt.", "Favoris musique": "Musik-Favoriten", "Mes favoris": "Meine Favoriten", "Flashs généraux sur les basses": "Allgemeine Blitze bei Bässen", "Luminosité du fond (0 = éteint)": "Hintergrundhelligkeit (0 = aus)", "Luminosité sur les temps forts": "Helligkeit bei starken Beats", "Marche arrière sur les gros drops": "Rückwärtslauf bei großen Drops", "Mouvement au tempo (à-coups sur chaque temps)": "Bewegung im Tempo (Ruck bei jedem Beat)", "Probabilité de scintillement": "Funkelwahrscheinlichkeit", "Ralentis sur les gros drops": "Zeitlupe bei großen Drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Noch nichts. Tippe unter Effekte auf „Speichern“.", "Scintillements ajoutés": "Hinzugefügtes Funkeln", "Scintillements dans … des effets": "Funkeln in … der Effekte", "Transition quand la liste reboucle": "Übergang beim Neustart der Liste", "Transitions : douces ← → vives": "Übergänge: sanft ← → lebhaft", "Vitesse des effets": "Tempo der Effekte", "DJ arrêté.": "DJ gestoppt.", "en attente de musique (ambiance douce)": "wartet auf Musik (sanfte Stimmung)", "■ Arrêter le mode DJ": "■ DJ-Modus beenden", "🤖 Lancer le mode DJ": "🤖 DJ-Modus starten", "★ Favori": "★ Favorit", "☆ Favori": "☆ Favorit", "★ Favoris": "★ Favoriten", "🎵 Ajouter aux favoris musique": "🎵 Zu Musik-Favoriten hinzufügen", "🎵 Retirer des favoris musique": "🎵 Aus Musik-Favoriten entfernen", "⭐ Mes favoris": "⭐ Meine Favoriten", "🎵 Favoris musique": "🎵 Musik-Favoriten", "✓ Enregistré dans Mes effets": "✓ In Meine Effekte gespeichert", "Programme arrêté sur le téléphone.": "Das Programm wurde auf dem Telefon beendet.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "Die Engine ist gestoppt. Schließe die App und öffne sie neu.", "intense": "intensiv", "calme": "ruhig", "Calme": "Ruhig", "Dynamique": "Lebhaft", "Spectacle au hasard": "Zufällige Show", "Ma liste": "Meine Liste", "Ma spirale": "Meine Spirale", "Aide": "Hilfe", "Langue": "Sprache", "Fermer": "Schließen", "Que fait cet effet ?": "Was macht dieser Effekt?", "Appuie sur Chercher mes guirlandes.": "Tippe auf „Meine Lichterketten suchen“.", "Aucune guirlande connectée.": "Keine Lichterkette verbunden.", "Recherche en cours (jusqu'à 20 secondes)...": "Suche läuft (bis zu 20 Sekunden)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Keine Lichterkette gefunden. Prüfe das WLAN.", "Connecte d'abord une guirlande.": "Verbinde zuerst eine Lichterkette.", "Arc-en-ciel": "Regenbogen", "Vitesse": "Tempo", "maximum": "Maximum", "Fréquence des changements d'effet": "Häufigkeit der Effektwechsel", "En cours": "Läuft gerade", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Tipp: Damit der Bildschirm bei Musik an bleibt, aktiviere in den Android-Entwickleroptionen „Aktiv lassen“ (der Bildschirm bleibt an, solange das Telefon lädt) oder nutze eine App aus dem Play Store, die den Bildschirm anlässt. Mehr in der Hilfe ❓.", "Plages horaires": "Zeitpläne", "Activer les plages horaires": "Zeitpläne aktivieren", "Luminosité de nuit": "Nachthelligkeit", "Jour": "Tag", "Nuit": "Nacht", "Éteint": "Aus", "+ Ajouter une plage": "+ Zeitraum hinzufügen", "à": "bis", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Tag: normale Helligkeit. Nacht: reduzierte Helligkeit. Aus: Der Baum bleibt dunkel. Außerhalb aller Zeiträume gilt der Tagmodus. Die Zeitpläne schalten den Baum von selbst ein und aus.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "Das Mikrofon startet automatisch mit dem DJ-Modus und stoppt mit ihm.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Bei den Bässen: allgemeine Blitze und Beschleunigungen. Bei großen Drops: Zeitlupe, Rückwärtslauf, Farb- und Effektwechsel. Das Funkeln hängt nicht vom Bass ab: bei 0 % gibt es keins, sonst erscheinen zufällig Salven greller Punkte. Ohne Mikrofon bleibt der DJ in sanfter Stimmung.", "Neige qui s'accumule": "Schnee, der sich auftürmt", "Sablier liquide": "Flüssige Sanduhr", "Sablier de sable": "Sanduhr mit Sand", "Tetris": "Tetris", "Nombre de filets": "Anzahl der Fäden", "Épaisseur du filet": "Dicke des Fadens", "Taille du sablier": "Größe der Sanduhr", "Épaisseur de la neige": "Schneehöhe", "Nombre de gouttes": "Anzahl der Tropfen", "Largeur des ondulations": "Breite der Wellen", "Taille des ondulations": "Größe der Wellen", "Vague douce": "Sanfte Welle", "Vers le centre": "Zur Mitte", "Persiennes": "Jalousien", "Rideau qui s'ouvre": "Sich öffnender Vorhang", "Cascade de colonnes": "Säulenkaskade", "Flash coloré": "Farbblitz", "Bandes alternées": "Wechselnde Streifen", "Anneau lumineux": "Leuchtring", "Durée moyenne d'un effet": "Durchschnittliche Effektdauer", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Tag: normale Helligkeit. Nacht: reduzierte Helligkeit. Außerhalb der Zeiträume ist der Baum aus. Die Zeiträume schalten den Baum von selbst ein und aus.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Gruppen, aus denen der DJ wählt (keine = alle Effekte)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "DJ-Modus: Lass den Bildschirm des Telefons an und die App geöffnet, sonst wird die Musik nicht mehr gehört und die Lichterketten frieren ein. Lies die Hilfe (Knopf ❓ Hilfe am Baum) oder die README für Tipps.", "OK, lancer le mode DJ": "OK, DJ-Modus starten", "Lire l'aide": "Hilfe lesen", "Télécommande": "Fernbedienung", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Steuerung von einem anderen Gerät im selben WLAN erlauben", "Code à 4 chiffres": "4-stelliger Code", "Enregistrer le code": "Code speichern", "Adresse à ouvrir :": "Zu öffnende Adresse:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "Öffne auf dem anderen Gerät (iPhone, Tablet, Computer) die Adresse im Browser und gib den Code ein. Dieses Telefon muss eingeschaltet bleiben, mit geöffneter App. Aktiviere die Fernbedienung nur in einem vertrauenswürdigen WLAN.", "Version": "Version", "Rechercher une mise à jour": "Nach Updates suchen", "Vérification en cours…": "Prüfung läuft…", "Tu as la dernière version.": "Du hast die neueste Version.", "Impossible de vérifier (pas de connexion ?).": "Prüfung nicht möglich (keine Verbindung?).", "Nouvelle version disponible :": "Neue Version verfügbar:", "Ouvrir la page de téléchargement": "Download-Seite öffnen", "secondes": "Sekunden", "Réduire": "Einklappen", "Aperçu": "Vorschau", "Douceur des scintillements": "Weichheit der Funkeleffekte", "Au hasard": "Zufällig", "Balayage": "Wischen", "Vague": "Welle", "Mélangées": "Gemischt", "L'une après l'autre": "Nacheinander", "Liste de lecture": "Wiedergabeliste", "Mode DJ": "DJ-Modus", "Sans changement": "Unverändert", "Cette plage empiète sur une autre plage.": "Dieser Zeitraum überschneidet sich mit einem anderen.", "Le début et la fin sont identiques.": "Anfang und Ende sind gleich.", "Durée totale :": "Gesamtdauer:", "Code actuel :": "Aktueller Code:", "Code enregistré": "Code gespeichert", "Effets et listes": "Effekte und Listen", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exportiere deine Effekte und Listen in eine Datei, um sie zu sichern oder zu teilen, und importiere sie auf einem anderen Telefon.", "Exporter mes favoris": "Meine Favoriten exportieren", "Exporter la liste en cours": "Aktuelle Liste exportieren", "Exporter mes listes enregistrées": "Meine gespeicherten Listen exportieren", "Importer un fichier": "Datei importieren", "Import terminé.": "Import abgeschlossen.", "Fichier non reconnu.": "Datei nicht erkannt.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Entwickelt von Claude, einer KI, auf Wunsch eines sturen Menschen, der einen Baum wollte, der schöner blinkt als der der Nachbarn.", "Luminosité de l'effet": "Helligkeit des Effekts", "Écoulement": "Fluss", "Filet": "Strahl", "Gouttes": "Tropfen", "Épaisseur du filet ou des gouttes": "Dicke des Strahls oder Tropfengröße", "Couleur fixe": "Feste Farbe", "Fondu entre les couleurs": "Übergang zwischen den Farben", "Respiration (0 = parfaitement fixe)": "Atmen (0 = völlig starr)", "Allumer automatiquement au démarrage": "Beim Start automatisch einschalten", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Beim Start der App schaltet sich der Baum von selbst wieder ein, mit dem, was vorher lief (Liste oder DJ-Modus). Ist der Zeitplan aktiv, entscheidet er.", "Sauvegarde complète": "Vollständige Sicherung", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Eine einzige Datei mit deinen Effekten, Favoriten, Listen, Zeitplänen, DJ-Einstellungen und Lichterketten, um das Handy zu wechseln oder nach einer Neuinstallation alles wiederzufinden. Der Fernbedienungscode ist nicht enthalten.", "Sauvegarder tout": "Alles sichern", "Restaurer une sauvegarde": "Sicherung wiederherstellen", "Ça remplace tout : touche encore pour confirmer": "Das ersetzt alles: zum Bestätigen nochmal tippen", "Sauvegarde restaurée.": "Sicherung wiederhergestellt.", "Fichier de sauvegarde non reconnu.": "Sicherungsdatei nicht erkannt.", "Générateur de GIF": "GIF-Generator", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Erstelle ein animiertes GIF zum Senden an die Twinkly-App.", "Ouvrir le générateur de GIF": "GIF-Generator öffnen", "Lun": "Mo", "Mar": "Di", "Mer": "Mi", "Jeu": "Do", "Ven": "Fr", "Sam": "Sa", "Dim": "So", "Dupliquer": "Duplizieren", "Du centre vers les côtés": "Von der Mitte nach außen", "Des côtés vers le centre": "Von den Seiten zur Mitte", "De haut en bas": "Von oben nach unten", "De bas en haut": "Von unten nach oben", "De gauche à droite": "Von links nach rechts", "De droite à gauche": "Von rechts nach links", "Ambiance rapide": "Schnelle Stimmung", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tippe auf eine Stimmung: Der Baum geht an und das Licht läuft stundenlang in Schleife.", "Passer": "Überspringen", "Nouvel An": "Silvester", "Halloween": "Halloween", "Fête": "Party", "Aléatoire": "Zufall", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "Der DJ-Modus hört die Musik über das Mikrofon des Handys. Stelle die Empfindlichkeit ein:", "Bienvenue dans Sapin Studio": "Willkommen bei Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Ich suche deine Lichterketten im Netzwerk. Dieses Handy muss im selben WLAN sein wie die Lichterketten.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Achtung: Lichteffekte (Blitze, Stroboskop, schnelles Blinken) können Menschen beeinträchtigen, die empfindlich auf Blitzlicht reagieren oder an photosensibler Epilepsie leiden.", "J'ai compris, on commence": "Verstanden, los geht's", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Die Effekte der Familie Musik reagieren auf Geräusche: Sie nutzen das Mikrofon des Handys. Erlaube das Mikrofon, wenn danach gefragt wird, und lass den Bildschirm an, solange es läuft: Geht der Bildschirm aus, stoppt das Mikrofon und diese Effekte bewegen sich nicht mehr.", "Journal de l'appli": "App-Protokoll", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Unerwartete Stopps der App und Verbindungsverluste zu den Lichterketten, um zu verstehen, was passiert ist.", "Exporter": "Exportieren", "Vider": "Leeren", "Touche encore pour vider": "Zum Leeren nochmal tippen", "Aucun événement pour l'instant.": "Noch keine Ereignisse.", "Rechercher automatiquement les mises à jour": "Automatisch nach Updates suchen", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Beim Start, höchstens einmal am Tag, liest die App auf GitHub die Nummer der neuesten Version. Es wird nichts von dir gesendet. Das ist die einzige Internetverbindung der App.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Beim Start, höchstens einmal am Tag, liest die App auf GitHub die Nummer der neuesten Version. Es wird nichts von dir gesendet. Du kannst es hier oder später im Tab Lichterketten abwählen.", "Télécharger": "Herunterladen", "Eau qui remplit": "Füllendes Wasser", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Die Zeitpläne haben Vorrang: die Stimmung läuft während eines Zeitfensters und endet mit ihm.", "Images par seconde envoyées": "Gesendete Bilder pro Sekunde", "Connexion": "Verbindung", "Automatismes": "Automatik", "Sauvegardes": "Sicherungen", "Outils et version": "Werkzeuge und Version", "Scintillements dans": "Funkeln in", "des effets": "der Effekte", "Luminosité globale": "Gesamthelligkeit", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "Die Nachthelligkeit wirkt nur mit Zeitplänen (Nachtmodus).", "Tester la fluidité (10 s)": "Flüssigkeit testen (10 s)", "Largeur des comètes": "Breite der Kometen", "Largeur de l'ondulation": "Breite der Welle", "Taille de l'explosion": "Größe der Explosion", "Spéciaux": "Spezial", "auto": "auto", "Mesure approximative.": "Ungefähre Messung.", "Allume d'abord le sapin, puis relance le test.": "Schalte zuerst den Baum ein und starte den Test erneut.", "Mesure en cours :": "Messung läuft:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Sowohl das Telefon als auch das Netzwerk zeigen Ruckler.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "Das Problem liegt eher beim Telefon: Es sendet die Bilder unregelmäßig.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "Das Problem liegt eher im Netzwerk: Die Lichterketten antworten schlecht oder langsam.", "Tout va bien : l'envoi est régulier.": "Alles gut: Das Senden ist gleichmäßig.", "Plus longue pause :": "Längste Pause:", "cadence :": "Rate:", "images par seconde (objectif": "Bilder pro Sekunde (Ziel", "réponse des guirlandes :": "Antwort der Lichterketten:", "aucune": "keine", "erreurs réseau :": "Netzwerkfehler:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "Standard 15, was die Lichterketten meist melden. Höher bringt oft nichts und das Telefon arbeitet mehr; niedriger wirken schnelle Bewegungen weniger flüssig. Wenn der Baum ruckelt, probiere mehrere Werte.", "Compte à rebours automatique le 31 décembre": "Automatischer Countdown am 31. Dezember", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Am 31. Dezember um 23:59:50 Uhr zeigt der Baum 10, 9, 8… und endet um Mitternacht mit dem Feuerwerk, auch wenn er aus war. Danach läuft alles wie vorher weiter. Die App muss geöffnet bleiben.", "Effet précédent": "Vorheriger Effekt", "Effet suivant": "Nächster Effekt", "Éteindre dans": "Ausschalten in", "Lancer": "Starten", "Annuler": "Abbrechen", "Extinction dans": "Ausschalten in", "Télécommande avec cette application": "Diese App als Fernbedienung nutzen", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Aktiviere dies auf dem Telefon, das als Fernbedienung dient, nicht auf dem, das den Baum steuert. Die App startet die Steuerung nicht mehr: Sie öffnet die Fernbedienung des anderen Telefons (Adresse und Code stehen dort im Block Fernbedienung), und die Benachrichtigungstasten steuern dasselbe Telefon.", "Adresse, ex. http://192.168.1.20:8170": "Adresse, z. B. http://192.168.1.20:8170", "Utiliser": "Verwenden", "Disponible seulement dans l'appli Android.": "Nur in der Android-App verfügbar.", "Écris l'adresse et le code à 4 chiffres.": "Gib die Adresse und den 4-stelligen Code ein.", "Du centre vers le haut et le bas": "Von der Mitte nach oben und unten", "Du haut et du bas vers le centre": "Von oben und unten zur Mitte", "Bords adoucis": "Weiche Kanten", "Le mouvement glisse d'une LED à l'autre au lieu de sauter.": "Die Bewegung gleitet von LED zu LED, statt zu springen.", "images irrégulières :": "ungleichmäßige Bilder:", "Magie 3D": "3D-Magie", "Dragon de lumière": "Lichtdrache", "Planètes": "Planeten", "Portail magique": "Magisches Portal", "Phénix": "Phönix", "Baguette magique": "Zauberstab", "Étoile du sommet": "Stern der Spitze", "Givre magique": "Magischer Frost", "Ballet de fées": "Feenballett", "Ruban enchanté": "Verzaubertes Band", "Toile de lumière": "Lichtnetz", "Tour de lumière": "Lichtturm", "Manège enchanté": "Verzaubertes Karussell", "Nombre de dragons": "Anzahl der Drachen", "Longueur du dragon": "Länge des Drachen", "Nombre de planètes": "Anzahl der Planeten", "Taille des planètes": "Größe der Planeten", "Épaisseur de l'anneau": "Dicke des Rings", "Taille du point lumineux": "Größe des Lichtpunkts", "Nombre de cristaux": "Anzahl der Kristalle", "Nombre de brins": "Anzahl der Fäden", "Nombre de chevaux": "Anzahl der Pferde", "Taille des chevaux": "Größe der Pferde", "Intensité des couleurs": "Farbintensität", "Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.": "Entfernt das versteckte Weiß aus blassen Farben, nur am Baum. Echtes Weiß bleibt weiß.", "Train de Noël": "Weihnachtszug", "Essaim d'étoiles": "Sternenschwarm", "Longueur du train": "Länge des Zuges", "Cadence automatique, réglée sur tes guirlandes :": "Automatische Bildrate, auf deine Lichterketten abgestimmt:", "images par seconde": "Bilder pro Sekunde", "envoi en un seul bloc :": "Versand in einem Block:", "oui": "ja", "non": "nein", "Mode d'envoi (pour comparer)": "Sendemodus (zum Vergleichen)", "A · Petites pauses": "A · Kurze Pausen", "B · Une guirlande après l'autre": "B · Eine Lichterkette nach der anderen", "C · Tout d'un bloc": "C · Alles in einem Block", "envoi rapide : actif": "Schnellversand: aktiv", "envoi rapide : inactif": "Schnellversand: inaktiv", "morceau le plus en retard :": "spätester Teil:", "Spectacle dans le sapin": "Show im Baum gespeichert", "Les guirlandes gardent tes effets en petites boucles et les jouent toutes seules, sans téléphone ni Wi-Fi.": "Die Lichterketten speichern deine Effekte als kurze Schleifen und spielen sie allein ab, ohne Handy und WLAN.", "Enregistrer dans le sapin": "Im Baum speichern", "Lancer le spectacle": "Show starten", "Revenir au direct": "Zurück zu Live", "L'effet en cours": "Aktueller Effekt", "Boucle (secondes)": "Schleife (Sekunden)", "Joue pendant (secondes)": "Spielt (Sekunden)", "Boucles :": "Schleifen:", "Le spectacle est dans le sapin, tu peux fermer l'appli.": "Die Show ist im Baum, du kannst die App schließen.", "Le spectacle joue, tu peux fermer l'appli.": "Die Show läuft, du kannst die App schließen.", "Il faut vider la mémoire des guirlandes. Les effets mis par l'appli Twinkly seront effacés aussi.": "Der Speicher der Lichterketten muss geleert werden. Auch Effekte der Twinkly-App werden gelöscht.", "Tout effacer et enregistrer": "Alles löschen und speichern", "Arrêter le spectacle": "Show stoppen", "Effacer la mémoire": "Speicher löschen", "Efface aussi les effets Twinkly : appuie encore": "Löscht auch Twinkly-Effekte: nochmal tippen", "Le spectacle est arrêté, il reste dans la mémoire.": "Die Show ist gestoppt, sie bleibt im Speicher.", "La mémoire des guirlandes est vide.": "Der Speicher der Lichterketten ist leer.", "Fermer complètement l'appli": "App vollständig beenden", "Appuie encore pour tout fermer": "Nochmal tippen, um alles zu schließen", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer.": "Beendet alles, wie „Stopp erzwingen“: Motor, Benachrichtigung und Zeitpläne. Eine im Baum gespeicherte Show läuft weiter.", "Transition vers le suivant": "Übergang zum nächsten", "Durée (s)": "Dauer (s)", "Même transition partout": "Überall derselbe Übergang", "Une transition prend une des 30 places.": "Ein Übergang belegt einen der 30 Plätze.", "Places :": "Plätze:", "Cyclone": "Zyklon", "Nébuleuse": "Nebel im All", "Scanner holographique": "Hologramm-Scanner", "Volcan": "Vulkan", "Éclipse": "Sonnenfinsternis", "Cheveux d'ange": "Engelshaar", "Sentier d'étoiles": "Sternenpfad", "Guirlande torsadée": "Gedrehte Girlande", "Coup de minuit": "Schlag Mitternacht", "Bouquet final": "Großes Finale", "Cœur de lave": "Lavakern", "Pluie rebondissante": "Hüpfender Regen", "Largeur du tourbillon": "Breite des Wirbels", "Taille des nuages": "Größe der Wolken", "Épaisseur du plan": "Dicke der Ebene", "Nombre de coulées": "Anzahl der Lavaströme", "Taille des projections": "Größe der Brocken", "Taille de la lune": "Größe des Mondes", "Nombre de fils": "Anzahl der Fäden", "Épaisseur des fils": "Dicke der Fäden", "Largeur du sentier": "Breite des Pfads", "Largeur de la guirlande": "Breite der Girlande", "Largeur de l'onde": "Breite der Welle", "Quantité de braises": "Menge der Glut", "Quantité de gouttes": "Menge der Tropfen", "Taille des gouttes": "Größe der Tropfen", "Nombre de boules": "Anzahl der Kugeln", "Effets du spectacle": "Effekte der Show", "✏️ Renommer": "✏️ Umbenennen", "Valider": "OK", "Plus de choix": "Mehr Optionen", "Technique": "Technik", "boucle": "Schleife", "joue": "spielt", "Créer une liste au hasard": "Zufällige Liste erstellen", "💾 Enregistrer cette liste": "💾 Diese Liste speichern", "Liste au hasard": "Zufallsliste", "Mâchoires": "Farbkiefer", "Quart de tour": "Vierteldrehung", "Moitié-moitié": "Halb und halb", "Flèches géantes": "Riesenpfeile", "Étoile tournante": "Drehender Stern", "Nombre de dents": "Anzahl der Zähne", "Taille des dents": "Größe der Zähne", "Largeur de l'éclat": "Breite des Blitzes", "Hauteur des pointes": "Höhe der Spitzen", "Largeur des branches": "Breite der Arme", "Sablier lumineux": "Leuchtende Sanduhr", "Rencontre des spirales": "Treffen der Spiralen", "Coffre-fort": "Tresor", "Cathédrale de lumière": "Kathedrale aus Licht", "Tressage géant": "Riesenzopf", "Tourbillon montant": "Steigender Strudel", "Couronnes tournantes": "Drehende Kränze", "Torsion géante": "Riesendrehung", "Quantité de grains": "Menge der Körner", "Taille des grains": "Größe der Körner", "Inclinaison": "Neigung", "Enroulement": "Windung", "Vitesse des anneaux": "Tempo der Ringe", "Nombre de piliers": "Anzahl der Säulen", "Épaisseur des piliers": "Dicke der Säulen", "Nombre de rubans": "Anzahl der Bänder", "Nombre de vagues": "Anzahl der Wellen", "Nombre de couronnes": "Anzahl der Kränze", "Force de la torsion": "Stärke der Drehung", "Effets musicaux": "Musikeffekte", "✓ Effets musicaux": "✓ Musikeffekte", "✓ Tous": "✓ Alle", "Effets où le DJ pioche": "Effekte, aus denen der DJ wählt", "🎲 Spectacle au hasard": "🎲 Zufallsshow", "Pioche dans tes effets enregistrés, sans dépasser la durée maximum ni la mémoire des guirlandes.": "Wählt aus deinen gespeicherten Effekten, ohne Höchstdauer und Speicher zu überschreiten.", "Durée maximum (minutes)": "Höchstdauer (Minuten)", "Créer le spectacle": "Show erstellen", "Remplace la liste actuelle : appuie encore": "Ersetzt die aktuelle Liste: nochmal tippen", "choisi": "gewählt", "Ajusté pour finir l'effet, sans le couper au milieu.": "Angepasst, damit der Effekt zu Ende spielt.", "Mémoire des guirlandes :": "Speicher der Lichterketten:", "maximum inconnu (connecte les guirlandes)": "Maximum unbekannt (Lichterketten verbinden)", "Spectacle au hasard prêt. Vérifie la liste, puis enregistre-la dans le sapin.": "Zufallsshow fertig. Prüfe die Liste und speichere sie im Baum.", "Fusée": "Rakete", "Pendule géant": "Riesenpendel", "Ressort": "Sprungfeder", "Course-poursuite": "Verfolgungsjagd", "Marée": "Gezeiten", "Avalanche": "Lawine", "Coups de pinceau": "Pinselstriche", "Taille de la flamme": "Größe der Flamme", "Taille de la masse": "Größe der Masse", "Force de l'écrasement": "Stärke des Zusammendrückens", "Longueur des blocs": "Länge der Blöcke", "Force de la houle": "Stärke der Dünung", "Largeur du pinceau": "Breite des Pinsels", "Jouer": "Abspielen", "Transitions": "Übergänge", "images": "Bilder", "Le maximum": "So viele wie möglich", "Un nombre précis": "Eine feste Anzahl", "Combien ?": "Wie viele?", "Mémoire et limites": "Speicher und Grenzen", "Films maximum": "Höchstzahl der Filme", "Mémoire utilisée": "Genutzter Speicher", "Mesurer la mémoire": "Speicher messen", "Oublier la mesure": "Messung vergessen", "Efface toute la mémoire : appuie encore": "Löscht den ganzen Speicher: nochmal tippen", "Oublier : appuie encore": "Vergessen: nochmal tippen", "Cherche combien de films et d'images chaque guirlande accepte vraiment. Toute la mémoire est effacée ; ta liste d'effets reste ici. Compte quelques minutes.": "Findet heraus, wie viele Filme und Bilder jede Lichterkette wirklich annimmt. Der ganze Speicher wird gelöscht; deine Effektliste bleibt hier. Dauert ein paar Minuten.", "Échec :": "Fehlgeschlagen:", "Garder ce qui est passé et le jouer": "Behalten, was angekommen ist, und abspielen", "Mo": "MB", "Films :": "Filme:", "pas encore mesuré": "noch nicht gemessen", "Une transition prend un film.": "Ein Übergang belegt einen Film.", "Un tour complet :": "Eine ganze Runde:", "Trop de films : enlève un effet ou une transition.": "Zu viele Filme: Entferne einen Effekt oder einen Übergang.", "Trop lourd : raccourcis des boucles ou enlève un effet.": "Zu groß: Kürze Schleifen oder entferne einen Effekt.", "films :": "Filme:", "ou plus": "oder mehr", "liste de lecture :": "Wiedergabeliste:", "poids :": "Größe:", "au moins": "mindestens", "annoncé :": "angegeben:", "les films acceptés se lancent bien": "die angenommenen Filme starten", "la guirlande n'a pas confirmé qu'elle joue les films": "die Lichterkette hat nicht bestätigt, dass sie die Filme abspielt", "Nombre de films constaté pendant un envoi raté.": "Anzahl der Filme aus einer fehlgeschlagenen Übertragung.", "Pas encore mesuré : le nombre de films est réglé sur une valeur d'essai.": "Noch nicht gemessen: Die Anzahl der Filme steht auf einem Testwert.", "Spectacle au hasard prêt (# sur # effets enregistrés).": "Zufallsshow fertig (# von # gespeicherten Effekten).", "Tu en voulais #, il faut enregistrer plus d'effets.": "Du wolltest #: Speichere mehr Effekte.", "Boucles raccourcies à # s pour en faire tenir plus.": "Schleifen auf # s gekürzt, damit mehr hineinpassen.", "Ce qui bloque : le nombre de films.": "Begrenzt durch: die Anzahl der Filme.", "Ce qui bloque : la mémoire. Des boucles plus courtes en feraient tenir plus.": "Begrenzt durch: den Speicher. Mit kürzeren Schleifen passt mehr hinein.", "Ce qui bloque : la durée maximum.": "Begrenzt durch: die Höchstdauer.", "Vérifie la liste, puis enregistre-la dans le sapin.": "Prüfe die Liste und speichere sie dann im Baum.", "# films demandés, la limite est # : enlève un effet ou une transition": "# Filme gewünscht, die Grenze ist #: Entferne einen Effekt oder einen Übergang", "les boucles font # s, les guirlandes en gardent # s": "die Schleifen dauern # s, die Lichterketten behalten # s", "Envoi du film # sur #": "Film # von # wird gesendet", "Les # films sont passés, mais la guirlande ne prend que # films dans sa liste de lecture.": "Alle # Filme sind angekommen, aber die Lichterkette nimmt nur # in ihre Liste.", "# films sur # sont passés.": "# von # Filmen sind angekommen.", "refus de la guirlande, code #": "von der Lichterkette abgelehnt, Code #", "refus de la guirlande, HTTP #": "von der Lichterkette abgelehnt, HTTP #", "film refusé, code #": "Film abgelehnt, Code #", "la guirlande a coupé l'envoi": "die Lichterkette hat die Übertragung abgebrochen", "la guirlande refuse même un tout petit film": "die Lichterkette lehnt sogar einen winzigen Film ab", "la guirlande refuse la liste de lecture": "die Lichterkette lehnt die Wiedergabeliste ab", "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie.": "Das WLAN ist abgebrochen oder die Lichterkette antwortet nicht mehr: Versuch es nochmal.", "Même un tout petit film est refusé : c'est le nombre de films qui bloque.": "Sogar ein winziger Film wird abgelehnt: Die Anzahl der Filme ist die Grenze.", "L'appli retient # films maximum.": "Die App merkt sich höchstens # Filme.", "La mémoire est pleine : un petit film passe encore, c'est le poids qui bloque.": "Der Speicher ist voll: Ein kleiner Film passt noch, die Größe ist also die Grenze.", "Nombre de films : # passés": "Anzahl der Filme: # angekommen", "Longueur de la liste de lecture": "Länge der Wiedergabeliste", "Poids des images : # passées": "Größe der Bilder: # angekommen", "Mesure terminée. Le spectacle est à renvoyer dans le sapin.": "Messung fertig. Speichere die Show erneut im Baum.", "Le spectacle joue avec les films passés, tu peux fermer l'appli.": "Die Show läuft mit den angekommenen Filmen, du kannst die App schließen.", "aucun effet ne tient dans cette durée ou cette mémoire": "kein Effekt passt in diese Dauer oder diesen Speicher", "Films joués à la suite": "Filme hintereinander", "Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.": "Löscht den ganzen Speicher der Lichterketten; deine Effektliste bleibt hier. Dauert ein paar Minuten.", "# effets, # s sur #": "# Effekte, # s von #", "# effet, # s sur #": "# Effekt, # s von #", "# effets, # s": "# Effekte, # s", "# effet, # s": "# Effekt, # s", "# films sur #, # s sur #": "# Filme von #, # s von #", "# film sur #, # s sur #": "# Film von #, # s von #", "# films sur #, # s": "# Filme von #, # s", "# film sur #, # s": "# Film von #, # s", "Ton sapin peut jouer # films à la suite, # s au total.": "Dein Baum kann # Filme hintereinander spielen, # s insgesamt.", "Pas encore mesuré.": "Noch nicht gemessen.", "Les # films sont passés, mais la guirlande n'en joue que # à la suite.": "Alle # Filme sind angekommen, aber die Lichterkette spielt nur # hintereinander.", "Films joués à la suite : essai avec #": "Filme hintereinander: Versuch mit #", "Favori": "Favorit", "Favori musique": "Musik-Favorit", "Listes": "Listen", "Spectacle": "Show", "Essais": "Tests", "Choisir": "Auswählen", "Régler": "Anpassen", "Mouvement": "Bewegung", "Calques": "Ebenen", "Superpose jusqu'à trois effets.": "Lege bis zu drei Effekte übereinander.", "Tu choisis l'effet du calque #": "Du wählst den Effekt für Ebene #", "Allumer le sapin": "Baum einschalten", "● Allumé · arrêter": "● An · stoppen", "✨ Ambiance": "✨ Stimmung", "Ambiance": "Stimmung", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.": "⭐ Favoriten: allgemeine Effekte · 🎵 Musik-Favoriten: Effekte nur für Musikstimmungen. Beide werden auch in Zufallslisten und im DJ-Modus genutzt.", "Style du hasard": "Zufallsstil", "Un seul effet au hasard": "Ein einzelner Zufallseffekt", "Effets de la liste": "Effekte der Liste", "Modifier la liste": "Liste bearbeiten", "Enregistrer": "Speichern", "Le sapin garde le spectacle en mémoire et le joue tout seul, sans téléphone ni Wi-Fi.": "Der Baum speichert die Show und spielt sie allein, ohne Handy und WLAN.", "La liste": "Die Liste", "Régler tous les effets": "Alle Effekte anpassen", "Appliquer à tous": "Auf alle anwenden", "Ne pas changer": "Nicht ändern", "Réglages fins": "Feineinstellungen", "Minuterie du sapin": "Baum-Timer", "Allumer et éteindre tous les jours": "Jeden Tag ein- und ausschalten", "Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).": "Funktioniert auch bei geschlossener App, für die gespeicherte Show. Für Live-Effekte nimm die Zeitpläne (Tab Einstellungen).", "La minuterie est réglée dans le sapin.": "Der Timer ist im Baum eingestellt.", "La minuterie du sapin est arrêtée.": "Der Baum-Timer ist aus.", "choisis deux heures différentes": "wähle zwei verschiedene Uhrzeiten", "la guirlande n'a pas gardé la minuterie": "die Lichterkette hat den Timer nicht gespeichert", "Un spectacle": "Eine Show", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Réglages.": "Beim Start liest die App höchstens einmal am Tag auf GitHub die Nummer der neuesten Version. Von dir wird nichts gesendet. Du kannst es hier oder später im Tab Einstellungen abschalten.", "Costumes de Noël": "Weihnachtskostüme", "Pull de Noël": "Weihnachtspulli", "Gyroscope": "Gyroskop", "Sucette géante": "Riesenlutscher", "Sapin enneigé": "Verschneiter Baum", "Bougie géante": "Riesenkerze", "Largeur de la ceinture": "Gürtelbreite", "Nombre de motifs": "Anzahl der Muster", "Hauteur des rangs": "Höhe der Reihen", "Hauteur de la flamme": "Höhe der Flamme", "Largeur des anneaux": "Breite der Ringe", "Largeur des bandes": "Breite der Bänder", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.": "Stoppt alles, wie „Beenden erzwingen“: Motor, Benachrichtigung und Zeitpläne. Eine im Baum gespeicherte Show läuft weiter; Uhrzeiten gibst du ihr mit dem Baum-Timer.", "1. Les effets": "1. Die Effekte", "2. L'envoi": "2. Übertragen", "# films sur #": "# Filme von #", "# film sur #": "# Film von #", "Sans transitions, il en tiendrait plus.": "Ohne Übergänge würden mehr hineinpassen.", "En direct": "Live", "Dans le sapin": "Im Baum", "Joué par le téléphone : l'appli doit rester ouverte.": "Vom Handy gespielt: Die App muss offen bleiben.", "Joué par le sapin tout seul : tu peux fermer l'appli.": "Vom Baum allein gespielt: Du kannst die App schließen.", "Lancer depuis le téléphone": "Vom Handy starten", "Lancer dans le sapin": "Im Baum starten", "Le sapin joue son spectacle": "Der Baum spielt seine Show", "Aucune guirlande : touche ici pour la chercher ›": "Keine Lichterkette: Hier tippen zum Suchen ›", "Mes spectacles": "Meine Shows", "Nom du spectacle": "Name der Show", "Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.": "Speichert die Liste unten in der App, ohne sie an den Baum zu senden. Ein schon vergebener Name wird ersetzt.", "✓ Affiché": "✓ Angezeigt", "Ouvrir": "Öffnen", "Remplace la liste : appuie encore": "Ersetzt die Liste: nochmal tippen", "Supprimer ?": "Löschen?", "Aucun spectacle enregistré.": "Keine gespeicherte Show.", "Spectacle #": "Show #", "# effets": "# Effekte", "# effet": "# Effekt", "Sapin pompette": "Beschwipster Baum", "Mèche allumée": "Brennende Lunte", "Force du tangage": "Stärke des Schwankens", "Grosseur de la mèche": "Dicke der Lunte", "Sapinova, le jeu": "Sapinova, das Spiel", "🎮 Jouer à Sapinova": "🎮 Sapinova spielen", "Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.": "Wenn der Baum live läuft, reagiert er auf dein Spiel. Sonst schließt sich Sapin Studio und macht dem Spiel Platz.", "C'est toi ou c'est mes LED qui chauffent ?": "Bist du das, oder werden meine LEDs heiß?", "Je perds mes aiguilles pour toi.": "Für dich verliere ich meine Nadeln.", "Toutes mes lumières, et je ne brille que pour toi.": "So viele Lichter, und ich leuchte nur für dich.", "Reste, je suis libre jusqu'à l'Épiphanie.": "Bleib, ich bin bis Dreikönig frei.", "Bon, on joue ?": "Na, spielen wir?", "Enregistrer l'effet en cours": "Aktuellen Effekt speichern", "Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.": "Wählt aus Meine Effekte (mindestens ein gespeicherter Effekt), innerhalb der Höchstdauer und des Speichers der Lichterketten.", "💾 Enregistrer l'effet affiché": "💾 Angezeigten Effekt speichern", "💾 Enregistrer l'effet en cours de lecture": "💾 Laufenden Effekt speichern", "💾 Enregistrer l'effet que je règle": "💾 Effekt speichern, den ich anpasse", "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.": "Noch nichts. Tippe oben auf 💾 neben dem Effektnamen.", "Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.": "Füge den aktuellen Effekt oder die aus Meine Effekte hinzu. Zum Behalten oben auf 💾 tippen.", "garde d'abord des effets avec 💾, en haut. Les effets musicaux ne comptent pas": "behalte zuerst Effekte mit 💾, oben. Musikeffekte zählen nicht"}, "pt": {"Bandes de couleurs": "Faixas de cores", "Spirale": "Espiral", "Phare tournant": "Farol giratório", "Anneaux du centre": "Anéis do centro", "Vague qui remplit": "Onda que preenche", "Grosse vague": "Grande onda", "Dégradé qui défile": "Degradê em movimento", "Respiration": "Respiração", "Rideau de scène": "Cortina de palco", "Guirlandes empilées": "Pisca-piscas empilhados", "Plasma": "Plasma", "Scintillements": "Cintilações", "Cascade scintillante": "Cascata cintilante", "Neige": "Neve", "Congère de neige": "Monte de neve", "Illumination du sapin": "Iluminação da árvore", "Bougies": "Velas", "Feu": "Fogo", "Feux d'artifice": "Fogos de artifício", "Compte à rebours": "Contagem regressiva", "Poussière de fée": "Pó de fada", "Lucioles": "Vaga-lumes", "Tornade enchantée": "Tornado encantado", "Double hélice": "Dupla hélice", "Comètes magiques": "Cometas mágicos", "Papillon": "Borboleta", "Vitrail": "Vitral", "Lampe à lave": "Lâmpada de lava", "Onde de choc": "Onda de choque", "Aurore boréale": "Aurora boreal", "Galaxie": "Galáxia", "Kaléidoscope": "Caleidoscópio", "Éclairs": "Raios", "Pluie de météores": "Chuva de meteoros", "Bulle voyageuse": "Bolha viajante", "Bulles qui éclatent": "Bolhas que estouram", "Cœurs qui montent": "Corações que sobem", "Cœur battant": "Coração batendo", "Citrouilles": "Abóboras", "Chauves-souris": "Morcegos", "Fantômes": "Fantasmas", "Feuilles d'automne": "Folhas de outono", "Confettis": "Confete", "Ballons": "Balões", "Gâteau d'anniversaire": "Bolo de aniversário", "Fusées de fête": "Foguetes de festa", "Boule disco": "Globo de discoteca", "Égaliseur": "Equalizador", "Ola du stade": "Ola de estádio", "Océan": "Oceano", "Fleurs qui éclosent": "Flores que desabrocham", "Sucre d'orge": "Bengala doce", "Cadeaux": "Presentes", "Lames tournantes": "Lâminas giratórias", "Gyroscope fou": "Giroscópio maluco", "Damier 3D": "Tabuleiro 3D", "Culbuto": "João-bobo", "Balles rebondissantes": "Bolas quicando", "Tremblement de terre": "Terremoto", "Machine à laver": "Máquina de lavar", "Big bang": "Big bang", "Trou noir": "Buraco negro", "Glitch": "Glitch", "Ascenseurs fous": "Elevadores malucos", "Gelée tremblotante": "Gelatina tremida", "Laser éventail": "Laser leque", "Laser balayage": "Laser varredura", "Lasers croisés": "Lasers cruzados", "Laser show": "Show de laser", "Pluie de lasers": "Chuva de lasers", "Projecteurs": "Holofotes", "Basses": "Graves", "Bandes en sens inverse": "Faixas em sentido oposto", "Spirales contraires": "Espirais opostas", "Petits serpents": "Cobrinhas", "Pluie numérique": "Chuva digital", "Ping-pong de lumière": "Ping-pong de luz", "Boule à facettes": "Globo de espelhos", "Stroboscope": "Estroboscópio", "Tunnel de lumière": "Túnel de luz", "Spectre musical": "Espectro musical", "Pulsations": "Pulsações", "Flash au rythme": "Flash no ritmo", "Niveau de volume": "Nível de volume", "Formes": "Formas", "Noël": "Natal", "Magie": "Magia", "Fêtes & saisons": "Festas e estações", "Déjantés 3D": "Malucos 3D", "Boîte de nuit": "Balada", "Musique": "Música", "Bas vers haut": "De baixo para cima", "Haut vers bas": "De cima para baixo", "Gauche vers droite": "Da esquerda para a direita", "Droite vers gauche": "Da direita para a esquerda", "Arrière vers avant": "De trás para a frente", "Avant vers arrière": "Da frente para trás", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Do centro para fora", "Autour du sapin": "Ao redor da árvore", "Fondu": "Fusão", "Balayage vers le haut": "Varredura para cima", "Balayage vers le bas": "Varredura para baixo", "Balayage gauche-droite": "Varredura esquerda-direita", "Balayage arrière-avant": "Varredura trás-frente", "Spirale magique": "Espiral mágica", "Depuis le centre": "A partir do centro", "Étincelles magiques": "Faíscas mágicas", "Passage par le noir": "Passagem pelo preto", "Éclair blanc": "Flash branco", "Pixels aléatoires": "Pixels aleatórios", "Aucune": "Nenhuma", "En bas": "Embaixo", "Au centre": "No centro", "En haut": "Em cima", "À gauche": "À esquerda", "À droite": "À direita", "En bas et en haut": "Embaixo e em cima", "Les deux coins du bas": "Os dois cantos de baixo", "Ajouter la lumière": "Somar a luz", "Poser par-dessus": "Colocar por cima", "Luminosité au rythme": "Brilho no ritmo", "Vitesse selon le volume": "Velocidade conforme o volume", "Luminosité et vitesse": "Brilho e velocidade", "Anneaux à chaque temps fort": "Anéis a cada batida forte", "Calme la torsion": "Acalma a torção", "Densité des boules": "Densidade das bolas", "Douceur du bord": "Suavidade da borda", "Durée de chaque éclair": "Duração de cada raio", "Envergure": "Envergadura", "Faisceaux par source": "Feixes por fonte", "Fondu entre les bandes": "Fusão entre as faixas", "Force des secousses": "Força dos tremores", "Hauteur de la lumière": "Altura da luz", "Hauteur des colonnes": "Altura das colunas", "Hauteur des flammes": "Altura das chamas", "Hauteur du rideau": "Altura da cortina", "Hauteur maximale": "Altura máxima", "Largeur de la ola": "Largura da ola", "Largeur de la vague": "Largura da onda", "Largeur des anneaux (100 = collés)": "Largura dos anéis (100 = colados)", "Largeur des bandes (100 = collées)": "Largura das faixas (100 = coladas)", "Largeur des bras": "Largura dos braços", "Largeur des couleurs": "Largura das cores", "Largeur des faisceaux": "Largura dos feixes", "Largeur des faisceaux (100 = collés)": "Largura dos feixes (100 = colados)", "Largeur des flammes": "Largura das chamas", "Largeur des pixels": "Largura dos pixels", "Largeurs qui changent au hasard": "Larguras que mudam aleatoriamente", "Longueur de la cascade": "Comprimento da cascata", "Longueur de la traîne": "Comprimento do rastro", "Longueur de la traînée": "Comprimento do rastro", "Longueur des serpents": "Comprimento das cobras", "Longueur des traits": "Comprimento dos traços", "Longueur des traînées": "Comprimento dos rastros", "Nombre d'anneaux": "Número de anéis", "Nombre d'explosions": "Número de explosões", "Nombre d'étages": "Número de andares", "Nombre de balles": "Número de bolas", "Nombre de ballons": "Número de balões", "Nombre de bandes": "Número de faixas", "Nombre de bougies": "Número de velas", "Nombre de branches": "Número de ramos", "Nombre de bras": "Número de braços", "Nombre de bulles": "Número de bolhas", "Nombre de cadeaux": "Número de presentes", "Nombre de cercles": "Número de círculos", "Nombre de chauves-souris": "Número de morcegos", "Nombre de citrouilles": "Número de abóboras", "Nombre de colonnes": "Número de colunas", "Nombre de comètes": "Número de cometas", "Nombre de couleurs en rond": "Número de cores em círculo", "Nombre de couloirs": "Número de pistas", "Nombre de cœurs": "Número de corações", "Nombre de disques": "Número de discos", "Nombre de faisceaux": "Número de feixes", "Nombre de fantômes": "Número de fantasmas", "Nombre de feuilles": "Número de folhas", "Nombre de fleurs": "Número de flores", "Nombre de flocons": "Número de flocos", "Nombre de fusées": "Número de foguetes", "Nombre de fées": "Número de fadas", "Nombre de lames": "Número de lâminas", "Nombre de lucioles": "Número de vaga-lumes", "Nombre de morceaux": "Número de pedaços", "Nombre de météores": "Número de meteoros", "Nombre de projecteurs": "Número de holofotes", "Nombre de quartiers": "Número de segmentos", "Nombre de serpents": "Número de cobras", "Nombre de torsades": "Número de torções", "Nombre de tours": "Número de voltas", "Nombre de tranches": "Número de fatias", "Part de facettes allumées": "Proporção de facetas acesas", "Profondeur (100 = jusqu'au noir)": "Profundidade (100 = até o preto)", "Quantité d'éclats": "Quantidade de faíscas", "Quantité d'étoiles": "Quantidade de estrelas", "Quantité de confettis": "Quantidade de confete", "Quantité de traits": "Quantidade de traços", "Rythme des éclairs": "Ritmo dos raios", "Scintillement des boules": "Cintilação das bolas", "Taille de la bulle": "Tamanho da bolha", "Taille de la galaxie": "Tamanho da galáxia", "Taille des ailes": "Tamanho das asas", "Taille des balles": "Tamanho das bolas", "Taille des ballons": "Tamanho dos balões", "Taille des boules": "Tamanho das bolas", "Taille des bulles": "Tamanho das bolhas", "Taille des cadeaux": "Tamanho dos presentes", "Taille des cases": "Tamanho dos quadrados", "Taille des chiffres": "Tamanho dos dígitos", "Taille des citrouilles": "Tamanho das abóboras", "Taille des confettis": "Tamanho do confete", "Taille des couches": "Tamanho das camadas", "Taille des cœurs": "Tamanho dos corações", "Taille des explosions": "Tamanho das explosões", "Taille des facettes": "Tamanho das facetas", "Taille des fantômes": "Tamanho dos fantasmas", "Taille des feuilles": "Tamanho das folhas", "Taille des flammes": "Tamanho das chamas", "Taille des flocons": "Tamanho dos flocos", "Taille des gerbes": "Tamanho das explosões", "Taille des lucioles": "Tamanho dos vaga-lumes", "Taille des motifs": "Tamanho dos padrões", "Taille des météores": "Tamanho dos meteoros", "Taille des points": "Tamanho dos pontos", "Taille des ronds": "Tamanho das bolinhas", "Taille des taches": "Tamanho das manchas", "Taille des vagues": "Tamanho das ondas", "Taille des zones qui flashent": "Tamanho das áreas que piscam", "Taille des étoiles": "Tamanho das estrelas", "Taille du cœur": "Tamanho do coração", "Taille du gâteau": "Tamanho do bolo", "Torsion": "Torção", "Écart des spirales": "Espaçamento das espirais", "Écart entre les bandes": "Espaço entre as faixas", "Écart entre les tours": "Espaço entre as voltas", "Épaisseur de l'onde": "Espessura da onda", "Épaisseur de l'éclair": "Espessura do raio", "Épaisseur des anneaux": "Espessura dos anéis", "Épaisseur des brins": "Espessura dos fios", "Épaisseur des cercles": "Espessura dos círculos", "Épaisseur des disques": "Espessura dos discos", "Épaisseur des joints noirs": "Espessura das juntas pretas", "Épaisseur des lames": "Espessura das lâminas", "Épaisseur des ondes": "Espessura das ondas", "Allumer sur le sapin": "Acender na árvore", "● Allumé sur le sapin (toucher pour arrêter)": "● Aceso na árvore (toque para parar)", "Calques (effets superposés)": "Camadas (efeitos sobrepostos)", "Mélange": "Mistura", "Retirer": "Remover", "Effet": "Efeito", "Couleurs": "Cores", "Autre": "Outro", "Supprimer": "Excluir", "Supprimer cette couleur": "Excluir esta cor", "Couleur sur mesure": "Cor personalizada", "Plus ou moins de blanc": "Mais ou menos branco", "Tout en arc-en-ciel": "Tudo em arco-íris", "Réglages": "Ajustes", "🎲 Aléatoire pour cet effet": "🎲 Aleatório para este efeito", "Point de départ": "Ponto de partida", "Orientation": "Direção", "Fond (derrière l'effet)": "Fundo (atrás do efeito)", "Couleur des scintillements": "Cor das cintilações", "Garder cet effet": "Manter este efeito", "⭐ Enregistrer": "⭐ Salvar", "Effets où le hasard pioche": "Efeitos entre os quais o acaso escolhe", "Tous": "Todos", "Aucun": "Nenhum", "Choisir effet par effet": "Escolher efeito por efeito", "Style": "Estilo", "Calques par effet": "Camadas por efeito", "🎲 Un effet au hasard": "🎲 Um efeito aleatório", "Créer un spectacle au hasard": "Criar um show aleatório", "Nombre d'effets": "Número de efeitos", "Durées automatiques": "Durações automáticas", "Secondes par effet": "Segundos por efeito", "Créer et lancer": "Criar e iniciar", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Substitui a lista de reprodução atual. A duração de cada efeito varia em torno do valor escolhido.", "💾 Enregistrer ce spectacle": "💾 Salvar este show", "Mode DJ automatique": "Modo DJ automático", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temas entre os quais o DJ escolhe (nenhum = todos os efeitos):", "Le sapin écoute la musique": "A árvore escuta a música", "🎤 Écouter la musique": "🎤 Ouvir a música", "■ Arrêter l’écoute": "■ Parar de ouvir", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "O telefone escuta com o microfone: coloque-o perto da caixa de som. Mantenha esta página aberta e a tela acesa. Os efeitos da família «Música» seguem o ritmo; sem microfone tocam um ritmo de exemplo.", "Sensibilité": "Sensibilidade", "Tous les effets": "Todos os efeitos", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Todos os efeitos»: a luz e/ou a velocidade de qualquer efeito segue a música.", "Mes effets enregistrés": "Meus efeitos salvos", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favoritos: efeitos gerais · 🎵 Favoritos de música: efeitos reservados a climas musicais. As duas seleções estão disponíveis em Acaso e no modo DJ.", "⏮ Précédent": "⏮ Anterior", "▶ Lancer": "▶ Iniciar", "Suivant ⏭": "Próximo ⏭", "En boucle": "Em loop", "Stop": "Parar", "💾 Enregistrer l'effet en cours": "💾 Salvar o efeito atual", "Durée (secondes)": "Duração (segundos)", "Ajouter l'effet en cours": "Adicionar o efeito atual", "Même durée pour tous": "Mesma duração para todos", "Appliquer": "Aplicar", "🔀 Mélanger la liste": "🔀 Embaralhar a lista", "🎲 Transitions au hasard": "🎲 Transições aleatórias", "💾 Enregistrer la liste": "💾 Salvar a lista", "Mes listes enregistrées": "Minhas listas salvas", "Les effets de la liste": "Os efeitos da lista", "Chercher mes guirlandes": "Procurar meus pisca-piscas", "Ajouter": "Adicionar", "Luminosité": "Brilho", "Inverser haut et bas": "Inverter cima e baixo", "Inverser avant et arrière": "Inverter frente e trás", "Diagnostic": "Diagnóstico", "Effets": "Efeitos", "Hasard": "Acaso", "Mes effets": "Meus efeitos", "Liste": "Lista", "Guirlandes": "Pisca-piscas", "Nom de la liste": "Nome da lista", "ou adresse IP": "ou endereço IP", "+ Calque": "+ Camada", "+ Liste": "+ Lista", "Accélérations sur les basses": "Acelerações nos graves", "Ambiance : calme ← → dynamique": "Clima: calmo ← → dinâmico", "Aucun effet dans cette sélection.": "Nenhum efeito nesta seleção.", "Aucune liste enregistrée.": "Nenhuma lista salva.", "Changements de couleurs sur les drops": "Mudanças de cor nos drops", "Choisis au moins un effet.": "Escolha pelo menos um efeito.", "Favoris musique": "Favoritos de música", "Mes favoris": "Meus favoritos", "Flashs généraux sur les basses": "Flashes gerais nos graves", "Luminosité du fond (0 = éteint)": "Brilho do fundo (0 = apagado)", "Luminosité sur les temps forts": "Brilho nas batidas fortes", "Marche arrière sur les gros drops": "Marcha à ré nos grandes drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movimento no tempo (solavancos a cada batida)", "Probabilité de scintillement": "Probabilidade de cintilação", "Ralentis sur les gros drops": "Câmera lenta nos grandes drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nada por enquanto. Em Efeitos, toque em «Salvar».", "Scintillements ajoutés": "Cintilações adicionadas", "Scintillements dans … des effets": "Cintilações em … dos efeitos", "Transition quand la liste reboucle": "Transição quando a lista recomeça", "Transitions : douces ← → vives": "Transições: suaves ← → vivas", "Vitesse des effets": "Velocidade dos efeitos", "DJ arrêté.": "DJ parado.", "en attente de musique (ambiance douce)": "aguardando música (clima suave)", "■ Arrêter le mode DJ": "■ Parar o modo DJ", "🤖 Lancer le mode DJ": "🤖 Iniciar o modo DJ", "★ Favori": "★ Favorito", "☆ Favori": "☆ Favorito", "★ Favoris": "★ Favoritos", "🎵 Ajouter aux favoris musique": "🎵 Adicionar aos favoritos de música", "🎵 Retirer des favoris musique": "🎵 Remover dos favoritos de música", "⭐ Mes favoris": "⭐ Meus favoritos", "🎵 Favoris musique": "🎵 Favoritos de música", "✓ Enregistré dans Mes effets": "✓ Salvo em Meus efeitos", "Programme arrêté sur le téléphone.": "O programa parou no telefone.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "O motor está parado. Feche e reabra o app.", "intense": "intensa", "calme": "calma", "Calme": "Calmo", "Dynamique": "Dinâmico", "Spectacle au hasard": "Show aleatório", "Ma liste": "Minha lista", "Ma spirale": "Minha espiral", "Aide": "Ajuda", "Langue": "Idioma", "Fermer": "Fechar", "Que fait cet effet ?": "O que este efeito faz?", "Appuie sur Chercher mes guirlandes.": "Toque em Procurar meus pisca-piscas.", "Aucune guirlande connectée.": "Nenhum pisca-pisca conectado.", "Recherche en cours (jusqu'à 20 secondes)...": "Procurando (até 20 segundos)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Nenhum pisca-pisca encontrado. Verifique o Wi-Fi.", "Connecte d'abord une guirlande.": "Conecte primeiro um pisca-pisca.", "Arc-en-ciel": "Arco-íris", "Vitesse": "Velocidade", "maximum": "máximo", "Fréquence des changements d'effet": "Frequência de troca de efeito", "En cours": "Tocando agora", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Dica: para manter a tela acesa durante a música, ative «Permanecer ativo» nas opções do desenvolvedor do Android (a tela fica acesa enquanto o telefone carrega) ou use um app da Play Store que mantenha a tela acesa. Mais detalhes na ajuda ❓.", "Plages horaires": "Horários", "Activer les plages horaires": "Ativar horários", "Luminosité de nuit": "Brilho noturno", "Jour": "Dia", "Nuit": "Noite", "Éteint": "Apagado", "+ Ajouter une plage": "+ Adicionar horário", "à": "às", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Dia: brilho normal. Noite: brilho reduzido. Apagado: a árvore fica escura. Fora de qualquer horário vale o modo dia. Os horários ligam e desligam a árvore sozinhos.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "O microfone liga sozinho com o modo DJ e desliga junto com ele.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Nos graves: flashes gerais e aceleração. Nos grandes drops: câmera lenta, marcha à ré, mudanças de cor e de efeito. A cintilação não depende dos graves: com 0 % nunca aparece; senão surgem rajadas de pontos chamativos aleatórios. Sem microfone, o DJ fica em clima suave.", "Neige qui s'accumule": "Neve que se acumula", "Sablier liquide": "Ampulheta líquida", "Sablier de sable": "Ampulheta de areia", "Tetris": "Tetris", "Nombre de filets": "Número de fios", "Épaisseur du filet": "Espessura do fio", "Taille du sablier": "Tamanho da ampulheta", "Épaisseur de la neige": "Espessura da neve", "Nombre de gouttes": "Número de gotas", "Largeur des ondulations": "Largura das ondulações", "Taille des ondulations": "Tamanho das ondulações", "Vague douce": "Onda suave", "Vers le centre": "Em direção ao centro", "Persiennes": "Persianas", "Rideau qui s'ouvre": "Cortina que se abre", "Cascade de colonnes": "Cascata de colunas", "Flash coloré": "Flash colorido", "Bandes alternées": "Faixas alternadas", "Anneau lumineux": "Anel luminoso", "Durée moyenne d'un effet": "Duração média de um efeito", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Dia: brilho normal. Noite: brilho reduzido. Fora das faixas, a árvore fica apagada. As faixas ligam e desligam a árvore sozinhas.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temas entre os quais o DJ escolhe (nenhum = todos os efeitos)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modo DJ: mantenha a tela do telefone ligada e o app aberto; senão a música deixa de ser ouvida e os pisca-piscas congelam. Leia a ajuda (botão ❓ Ajuda na árvore) ou o README para dicas.", "OK, lancer le mode DJ": "OK, iniciar o modo DJ", "Lire l'aide": "Ler a ajuda", "Télécommande": "Controle remoto", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Permitir controle de outro aparelho na mesma rede Wi-Fi", "Code à 4 chiffres": "Código de 4 dígitos", "Enregistrer le code": "Salvar código", "Adresse à ouvrir :": "Endereço para abrir:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "No outro aparelho (iPhone, tablet, computador), abra o endereço no navegador e digite o código. Este telefone precisa ficar ligado com o app aberto. Ative o controle remoto apenas em uma rede Wi-Fi de confiança.", "Version": "Versão", "Rechercher une mise à jour": "Procurar atualizações", "Vérification en cours…": "Verificando…", "Tu as la dernière version.": "Você tem a versão mais recente.", "Impossible de vérifier (pas de connexion ?).": "Não foi possível verificar (sem conexão?).", "Nouvelle version disponible :": "Nova versão disponível:", "Ouvrir la page de téléchargement": "Abrir a página de download", "secondes": "segundos", "Réduire": "Recolher", "Aperçu": "Prévia", "Douceur des scintillements": "Suavidade das cintilações", "Au hasard": "Aleatório", "Balayage": "Varredura", "Vague": "Onda", "Mélangées": "Misturadas", "L'une après l'autre": "Uma após a outra", "Liste de lecture": "Lista de reprodução", "Mode DJ": "Modo DJ", "Sans changement": "Sem alteração", "Cette plage empiète sur une autre plage.": "Esta faixa se sobrepõe a outra.", "Le début et la fin sont identiques.": "O início e o fim são iguais.", "Durée totale :": "Duração total:", "Code actuel :": "Código atual:", "Code enregistré": "Código salvo", "Effets et listes": "Efeitos e listas", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Exporte seus efeitos e listas para um arquivo para guardá-los ou compartilhá-los, e importe-os em outro telefone.", "Exporter mes favoris": "Exportar meus favoritos", "Exporter la liste en cours": "Exportar a lista atual", "Exporter mes listes enregistrées": "Exportar minhas listas salvas", "Importer un fichier": "Importar um arquivo", "Import terminé.": "Importação concluída.", "Fichier non reconnu.": "Arquivo não reconhecido.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Criada por Claude, uma IA, a pedido de um humano teimoso que queria uma árvore que piscasse melhor que a dos vizinhos.", "Luminosité de l'effet": "Brilho do efeito", "Écoulement": "Fluxo", "Filet": "Fio", "Gouttes": "Gotas", "Épaisseur du filet ou des gouttes": "Espessura do fio ou tamanho das gotas", "Couleur fixe": "Cor fixa", "Fondu entre les couleurs": "Mistura entre as cores", "Respiration (0 = parfaitement fixe)": "Respiração (0 = totalmente fixo)", "Allumer automatiquement au démarrage": "Ligar automaticamente ao iniciar", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "Ao abrir o app, a árvore se acende sozinha com o que tocava antes (lista ou modo DJ). Se os horários estiverem ativos, são eles que decidem.", "Sauvegarde complète": "Backup completo", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Um único arquivo com seus efeitos, favoritos, listas, horários, ajustes do DJ e cordões de luzes, para trocar de celular ou recuperar tudo após reinstalar. O código do controle remoto não está incluído.", "Sauvegarder tout": "Salvar tudo", "Restaurer une sauvegarde": "Restaurar um backup", "Ça remplace tout : touche encore pour confirmer": "Isso substitui tudo: toque de novo para confirmar", "Sauvegarde restaurée.": "Backup restaurado.", "Fichier de sauvegarde non reconnu.": "Arquivo de backup não reconhecido.", "Générateur de GIF": "Gerador de GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crie um GIF animado para enviar ao app Twinkly.", "Ouvrir le générateur de GIF": "Abrir o gerador de GIF", "Lun": "Seg", "Mar": "Ter", "Mer": "Qua", "Jeu": "Qui", "Ven": "Sex", "Sam": "Sáb", "Dim": "Dom", "Dupliquer": "Duplicar", "Du centre vers les côtés": "Do centro para os lados", "Des côtés vers le centre": "Dos lados para o centro", "De haut en bas": "De cima para baixo", "De bas en haut": "De baixo para cima", "De gauche à droite": "Da esquerda para a direita", "De droite à gauche": "Da direita para a esquerda", "Ambiance rapide": "Ambiente rápido", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Toque em um ambiente: a árvore acende e a luz toca em ciclo por horas.", "Passer": "Pular", "Nouvel An": "Ano Novo", "Halloween": "Halloween", "Fête": "Festa", "Aléatoire": "Aleatório", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "O modo DJ ouve a música com o microfone do celular. Ajuste a sensibilidade:", "Bienvenue dans Sapin Studio": "Bem-vindo ao Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Estou procurando seus cordões de luzes na rede. Este celular deve estar no mesmo Wi-Fi que os cordões.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Atenção: os efeitos de luz (relâmpagos, estroboscópio, piscadas rápidas) podem incomodar pessoas sensíveis a luzes intermitentes ou com epilepsia fotossensível.", "J'ai compris, on commence": "Entendi, vamos começar", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Os efeitos da família Música reagem ao som: usam o microfone do celular. Permita o microfone quando pedir e deixe a tela ligada enquanto toca: se a tela apagar, o microfone para e esses efeitos deixam de se mexer.", "Journal de l'appli": "Registro do app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "As paradas inesperadas do app e as perdas de conexão com os cordões, para entender o que aconteceu.", "Exporter": "Exportar", "Vider": "Limpar", "Touche encore pour vider": "Toque de novo para limpar", "Aucun événement pour l'instant.": "Nenhum evento por enquanto.", "Rechercher automatiquement les mises à jour": "Procurar atualizações automaticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "Ao iniciar, no máximo uma vez por dia, o app lê no GitHub o número da versão mais recente. Nada seu é enviado. É a única conexão do app com a internet.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "Ao iniciar, no máximo uma vez por dia, o app lê no GitHub o número da versão mais recente. Nada seu é enviado. Você pode desmarcar aqui ou depois na aba Cordões.", "Télécharger": "Baixar", "Eau qui remplit": "Água que enche", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Os horários têm prioridade: o ambiente toca durante um intervalo e para no fim.", "Images par seconde envoyées": "Quadros por segundo enviados", "Connexion": "Conexão", "Automatismes": "Automações", "Sauvegardes": "Backups", "Outils et version": "Ferramentas e versão", "Scintillements dans": "Cintilações em", "des effets": "dos efeitos", "Luminosité globale": "Brilho global", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "O brilho noturno só vale com os horários (modo Noite).", "Tester la fluidité (10 s)": "Testar a fluidez (10 s)", "Largeur des comètes": "Largura dos cometas", "Largeur de l'ondulation": "Largura da ondulação", "Taille de l'explosion": "Tamanho da explosão", "Spéciaux": "Especiais", "auto": "auto", "Mesure approximative.": "Medição aproximada.", "Allume d'abord le sapin, puis relance le test.": "Acenda a árvore primeiro e repita o teste.", "Mesure en cours :": "Medindo:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Tanto o telefone quanto a rede apresentam travadas.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "O problema parece vir do telefone: ele envia os quadros de forma irregular.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "O problema parece vir da rede: as guirlandas respondem mal ou devagar.", "Tout va bien : l'envoi est régulier.": "Tudo certo: o envio está regular.", "Plus longue pause :": "Maior pausa:", "cadence :": "taxa:", "images par seconde (objectif": "quadros por segundo (meta", "réponse des guirlandes :": "resposta das guirlandas:", "aucune": "nenhuma", "erreurs réseau :": "erros de rede:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 por padrão, o que as guirlandas costumam anunciar. Mais alto quase não ajuda e o telefone trabalha mais; mais baixo, os movimentos rápidos ficam menos fluidos. Se a árvore travar, teste vários valores.", "Compte à rebours automatique le 31 décembre": "Contagem regressiva automática em 31 de dezembro", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Em 31 de dezembro às 23:59:50, a árvore mostra 10, 9, 8… e termina com os fogos de artifício à meia-noite em ponto, mesmo que estivesse apagada. Depois volta ao que fazia. O app deve ficar aberto.", "Effet précédent": "Efeito anterior", "Effet suivant": "Próximo efeito", "Éteindre dans": "Desligar em", "Lancer": "Iniciar", "Annuler": "Cancelar", "Extinction dans": "Desligamento em", "Télécommande avec cette application": "Usar este app como controle remoto", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Marque no telefone que serve de controle, não no que comanda a árvore. O app deixa de iniciar o motor: abre o controle remoto do outro telefone (endereço e código aparecem no bloco Controle remoto dele), e os botões da notificação comandam esse mesmo telefone.", "Adresse, ex. http://192.168.1.20:8170": "Endereço, ex. http://192.168.1.20:8170", "Utiliser": "Usar", "Disponible seulement dans l'appli Android.": "Disponível apenas no app Android.", "Écris l'adresse et le code à 4 chiffres.": "Digite o endereço e o código de 4 dígitos.", "Du centre vers le haut et le bas": "Do centro para cima e para baixo", "Du haut et du bas vers le centre": "De cima e de baixo para o centro", "Bords adoucis": "Bordas suaves", "Le mouvement glisse d'une LED à l'autre au lieu de sauter.": "O movimento desliza de um LED para o outro em vez de saltar.", "images irrégulières :": "imagens irregulares:", "Magie 3D": "Magia 3D", "Dragon de lumière": "Dragão de luz", "Planètes": "Planetas", "Portail magique": "Portal mágico", "Phénix": "Fênix", "Baguette magique": "Varinha mágica", "Étoile du sommet": "Estrela do topo", "Givre magique": "Geada mágica", "Ballet de fées": "Balé de fadas", "Ruban enchanté": "Fita encantada", "Toile de lumière": "Teia de luz", "Tour de lumière": "Torre de luz", "Manège enchanté": "Carrossel encantado", "Nombre de dragons": "Número de dragões", "Longueur du dragon": "Comprimento do dragão", "Nombre de planètes": "Número de planetas", "Taille des planètes": "Tamanho dos planetas", "Épaisseur de l'anneau": "Espessura do anel", "Taille du point lumineux": "Tamanho do ponto de luz", "Nombre de cristaux": "Número de cristais", "Nombre de brins": "Número de fios", "Nombre de chevaux": "Número de cavalos", "Taille des chevaux": "Tamanho dos cavalos", "Intensité des couleurs": "Intensidade das cores", "Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.": "Retira o branco escondido nas cores claras, só na árvore. O branco puro continua branco.", "Train de Noël": "Trem de Natal", "Essaim d'étoiles": "Enxame de estrelas", "Longueur du train": "Comprimento do trem", "Cadence automatique, réglée sur tes guirlandes :": "Cadência automática, ajustada às suas guirlandas:", "images par seconde": "imagens por segundo", "envoi en un seul bloc :": "envio em um só bloco:", "oui": "sim", "non": "não", "Mode d'envoi (pour comparer)": "Modo de envio (para comparar)", "A · Petites pauses": "A · Pequenas pausas", "B · Une guirlande après l'autre": "B · Uma guirlanda após a outra", "C · Tout d'un bloc": "C · Tudo em um bloco", "envoi rapide : actif": "envio rápido: ativo", "envoi rapide : inactif": "envio rápido: inativo", "morceau le plus en retard :": "parte mais atrasada:", "Spectacle dans le sapin": "Show guardado na árvore", "Les guirlandes gardent tes effets en petites boucles et les jouent toutes seules, sans téléphone ni Wi-Fi.": "As guirlandas guardam seus efeitos em loops curtos e os reproduzem sozinhas, sem celular nem Wi-Fi.", "Enregistrer dans le sapin": "Salvar na árvore", "Lancer le spectacle": "Iniciar o show", "Revenir au direct": "Voltar ao vivo", "L'effet en cours": "O efeito atual", "Boucle (secondes)": "Loop (segundos)", "Joue pendant (secondes)": "Toca por (segundos)", "Boucles :": "Loops:", "Le spectacle est dans le sapin, tu peux fermer l'appli.": "O show está na árvore, você pode fechar o app.", "Le spectacle joue, tu peux fermer l'appli.": "O show está tocando, você pode fechar o app.", "Il faut vider la mémoire des guirlandes. Les effets mis par l'appli Twinkly seront effacés aussi.": "É preciso esvaziar a memória das guirlandas. Os efeitos do app Twinkly também serão apagados.", "Tout effacer et enregistrer": "Apagar tudo e salvar", "Arrêter le spectacle": "Parar o show", "Effacer la mémoire": "Apagar a memória", "Efface aussi les effets Twinkly : appuie encore": "Apaga também os efeitos Twinkly: toque de novo", "Le spectacle est arrêté, il reste dans la mémoire.": "O show está parado, ele continua na memória.", "La mémoire des guirlandes est vide.": "A memória das guirlandas está vazia.", "Fermer complètement l'appli": "Fechar o app completamente", "Appuie encore pour tout fermer": "Toque de novo para fechar tudo", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer.": "Para tudo, como “Forçar parada”: motor, notificação e horários. Um show guardado na árvore continua tocando.", "Transition vers le suivant": "Transição para o próximo", "Durée (s)": "Duração (s)", "Même transition partout": "Mesma transição em todos", "Une transition prend une des 30 places.": "Uma transição ocupa uma das 30 vagas.", "Places :": "Vagas:", "Cyclone": "Ciclone", "Nébuleuse": "Nebulosa", "Scanner holographique": "Scanner holográfico", "Volcan": "Vulcão", "Éclipse": "Eclipse", "Cheveux d'ange": "Cabelo de anjo", "Sentier d'étoiles": "Trilha de estrelas", "Guirlande torsadée": "Guirlanda trançada", "Coup de minuit": "Badaladas da meia-noite", "Bouquet final": "Grande final", "Cœur de lave": "Coração de lava", "Pluie rebondissante": "Chuva saltitante", "Largeur du tourbillon": "Largura do redemoinho", "Taille des nuages": "Tamanho das nuvens", "Épaisseur du plan": "Espessura do plano", "Nombre de coulées": "Número de fluxos", "Taille des projections": "Tamanho das projeções", "Taille de la lune": "Tamanho da lua", "Nombre de fils": "Número de fios", "Épaisseur des fils": "Espessura dos fios", "Largeur du sentier": "Largura da trilha", "Largeur de la guirlande": "Largura da guirlanda", "Largeur de l'onde": "Largura da onda", "Quantité de braises": "Quantidade de brasas", "Quantité de gouttes": "Quantidade de gotas", "Taille des gouttes": "Tamanho das gotas", "Nombre de boules": "Número de bolas", "Effets du spectacle": "Efeitos do show", "✏️ Renommer": "✏️ Renomear", "Valider": "OK", "Plus de choix": "Mais opções", "Technique": "Técnico", "boucle": "loop", "joue": "toca", "Créer une liste au hasard": "Criar uma lista aleatória", "💾 Enregistrer cette liste": "💾 Salvar esta lista", "Liste au hasard": "Lista aleatória", "Mâchoires": "Mandíbulas", "Quart de tour": "Quarto de volta", "Moitié-moitié": "Meio a meio", "Flèches géantes": "Setas gigantes", "Étoile tournante": "Estrela giratória", "Nombre de dents": "Número de dentes", "Taille des dents": "Tamanho dos dentes", "Largeur de l'éclat": "Largura do clarão", "Hauteur des pointes": "Altura das pontas", "Largeur des branches": "Largura dos braços", "Sablier lumineux": "Ampulheta luminosa", "Rencontre des spirales": "Encontro das espirais", "Coffre-fort": "Cofre", "Cathédrale de lumière": "Catedral de luz", "Tressage géant": "Trança gigante", "Tourbillon montant": "Redemoinho crescente", "Couronnes tournantes": "Coroas giratórias", "Torsion géante": "Torção gigante", "Quantité de grains": "Quantidade de grãos", "Taille des grains": "Tamanho dos grãos", "Inclinaison": "Inclinação", "Enroulement": "Enrolamento", "Vitesse des anneaux": "Velocidade dos anéis", "Nombre de piliers": "Número de pilares", "Épaisseur des piliers": "Espessura dos pilares", "Nombre de rubans": "Número de fitas", "Nombre de vagues": "Número de ondas", "Nombre de couronnes": "Número de coroas", "Force de la torsion": "Força da torção", "Effets musicaux": "Efeitos musicais", "✓ Effets musicaux": "✓ Efeitos musicais", "✓ Tous": "✓ Todos", "Effets où le DJ pioche": "Efeitos que o DJ usa", "🎲 Spectacle au hasard": "🎲 Show aleatório", "Pioche dans tes effets enregistrés, sans dépasser la durée maximum ni la mémoire des guirlandes.": "Escolhe entre seus efeitos salvos, sem passar da duração máxima nem da memória das guirlandas.", "Durée maximum (minutes)": "Duração máxima (minutos)", "Créer le spectacle": "Criar o show", "Remplace la liste actuelle : appuie encore": "Substitui a lista atual: toque de novo", "choisi": "escolhido", "Ajusté pour finir l'effet, sans le couper au milieu.": "Ajustado para terminar o efeito, sem cortá-lo no meio.", "Mémoire des guirlandes :": "Memória das guirlandas:", "maximum inconnu (connecte les guirlandes)": "máximo desconhecido (conecte as guirlandas)", "Spectacle au hasard prêt. Vérifie la liste, puis enregistre-la dans le sapin.": "Show aleatório pronto. Confira a lista e salve na árvore.", "Fusée": "Foguete", "Pendule géant": "Pêndulo gigante", "Ressort": "Mola", "Course-poursuite": "Perseguição", "Marée": "Maré", "Avalanche": "Avalanche", "Coups de pinceau": "Pinceladas", "Taille de la flamme": "Tamanho da chama", "Taille de la masse": "Tamanho da massa", "Force de l'écrasement": "Força da compressão", "Longueur des blocs": "Comprimento dos blocos", "Force de la houle": "Força das ondas", "Largeur du pinceau": "Largura do pincel", "Jouer": "Tocar", "Transitions": "Transições", "images": "imagens", "Le maximum": "O máximo", "Un nombre précis": "Um número exato", "Combien ?": "Quantos?", "Mémoire et limites": "Memória e limites", "Films maximum": "Máximo de filmes", "Mémoire utilisée": "Memória usada", "Mesurer la mémoire": "Medir a memória", "Oublier la mesure": "Esquecer a medição", "Efface toute la mémoire : appuie encore": "Apaga toda a memória: toque de novo", "Oublier : appuie encore": "Esquecer: toque de novo", "Cherche combien de films et d'images chaque guirlande accepte vraiment. Toute la mémoire est effacée ; ta liste d'effets reste ici. Compte quelques minutes.": "Descobre quantos filmes e imagens cada guirlanda aceita de verdade. Toda a memória é apagada; sua lista de efeitos fica aqui. Leva alguns minutos.", "Échec :": "Falha:", "Garder ce qui est passé et le jouer": "Manter o que passou e tocar", "Mo": "MB", "Films :": "Filmes:", "pas encore mesuré": "ainda não medido", "Une transition prend un film.": "Uma transição ocupa um filme.", "Un tour complet :": "Uma volta completa:", "Trop de films : enlève un effet ou une transition.": "Filmes demais: tire um efeito ou uma transição.", "Trop lourd : raccourcis des boucles ou enlève un effet.": "Pesado demais: encurte loops ou tire um efeito.", "films :": "filmes:", "ou plus": "ou mais", "liste de lecture :": "lista de reprodução:", "poids :": "peso:", "au moins": "pelo menos", "annoncé :": "anunciado:", "les films acceptés se lancent bien": "os filmes aceitos iniciam bem", "la guirlande n'a pas confirmé qu'elle joue les films": "a guirlanda não confirmou que toca os filmes", "Nombre de films constaté pendant un envoi raté.": "Número de filmes visto em um envio que falhou.", "Pas encore mesuré : le nombre de films est réglé sur une valeur d'essai.": "Ainda não medido: o número de filmes está em um valor de teste.", "Spectacle au hasard prêt (# sur # effets enregistrés).": "Show aleatório pronto (# de # efeitos salvos).", "Tu en voulais #, il faut enregistrer plus d'effets.": "Você queria #: salve mais efeitos.", "Boucles raccourcies à # s pour en faire tenir plus.": "Loops encurtados para # s para caber mais.", "Ce qui bloque : le nombre de films.": "O que limita: o número de filmes.", "Ce qui bloque : la mémoire. Des boucles plus courtes en feraient tenir plus.": "O que limita: a memória. Com loops mais curtos caberiam mais.", "Ce qui bloque : la durée maximum.": "O que limita: a duração máxima.", "Vérifie la liste, puis enregistre-la dans le sapin.": "Confira a lista e salve na árvore.", "# films demandés, la limite est # : enlève un effet ou une transition": "# filmes pedidos, o limite é #: tire um efeito ou uma transição", "les boucles font # s, les guirlandes en gardent # s": "os loops duram # s, as guirlandas guardam # s", "Envoi du film # sur #": "Enviando filme # de #", "Les # films sont passés, mais la guirlande ne prend que # films dans sa liste de lecture.": "Os # filmes passaram, mas a guirlanda só aceita # na lista.", "# films sur # sont passés.": "# filmes de # passaram.", "refus de la guirlande, code #": "recusado pela guirlanda, código #", "refus de la guirlande, HTTP #": "recusado pela guirlanda, HTTP #", "film refusé, code #": "filme recusado, código #", "la guirlande a coupé l'envoi": "a guirlanda cortou o envio", "la guirlande refuse même un tout petit film": "a guirlanda recusa até um filme minúsculo", "la guirlande refuse la liste de lecture": "a guirlanda recusa a lista de reprodução", "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie.": "O Wi-Fi caiu ou a guirlanda não responde mais: tente de novo.", "Même un tout petit film est refusé : c'est le nombre de films qui bloque.": "Até um filme minúsculo é recusado: o limite é o número de filmes.", "L'appli retient # films maximum.": "O app vai usar no máximo # filmes.", "La mémoire est pleine : un petit film passe encore, c'est le poids qui bloque.": "A memória está cheia: um filme pequeno ainda cabe, o limite é o peso.", "Nombre de films : # passés": "Número de filmes: # aceitos", "Longueur de la liste de lecture": "Tamanho da lista de reprodução", "Poids des images : # passées": "Peso das imagens: # aceitas", "Mesure terminée. Le spectacle est à renvoyer dans le sapin.": "Medição concluída. Salve o show na árvore de novo.", "Le spectacle joue avec les films passés, tu peux fermer l'appli.": "O show toca com os filmes que passaram, pode fechar o app.", "aucun effet ne tient dans cette durée ou cette mémoire": "nenhum efeito cabe nesta duração ou nesta memória", "Films joués à la suite": "Filmes seguidos", "Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.": "Apaga toda a memória das guirlandas; sua lista de efeitos fica aqui. Leva alguns minutos.", "# effets, # s sur #": "# efeitos, # s de #", "# effet, # s sur #": "# efeito, # s de #", "# effets, # s": "# efeitos, # s", "# effet, # s": "# efeito, # s", "# films sur #, # s sur #": "# filmes de #, # s de #", "# film sur #, # s sur #": "# filme de #, # s de #", "# films sur #, # s": "# filmes de #, # s", "# film sur #, # s": "# filme de #, # s", "Ton sapin peut jouer # films à la suite, # s au total.": "Sua árvore pode tocar # filmes seguidos, # s no total.", "Pas encore mesuré.": "Ainda não medido.", "Les # films sont passés, mais la guirlande n'en joue que # à la suite.": "Os # filmes passaram, mas a guirlanda só toca # seguidos.", "Films joués à la suite : essai avec #": "Filmes seguidos: testando #", "Favori": "Favorito", "Favori musique": "Favorito de música", "Listes": "Listas", "Spectacle": "Show", "Essais": "Testes", "Choisir": "Escolher", "Régler": "Ajustar", "Mouvement": "Movimento", "Calques": "Camadas", "Superpose jusqu'à trois effets.": "Sobreponha até três efeitos.", "Tu choisis l'effet du calque #": "Você escolhe o efeito da camada #", "Allumer le sapin": "Acender a árvore", "● Allumé · arrêter": "● Acesa · parar", "✨ Ambiance": "✨ Ambiente", "Ambiance": "Ambiente", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.": "⭐ Favoritos: efeitos gerais · 🎵 Favoritos de música: efeitos reservados aos ambientes musicais. Os dois também servem nas listas aleatórias e no modo DJ.", "Style du hasard": "Estilo aleatório", "Un seul effet au hasard": "Um só efeito aleatório", "Effets de la liste": "Efeitos da lista", "Modifier la liste": "Editar a lista", "Enregistrer": "Salvar", "Le sapin garde le spectacle en mémoire et le joue tout seul, sans téléphone ni Wi-Fi.": "A árvore guarda o show na memória e o toca sozinha, sem celular nem Wi-Fi.", "La liste": "A lista", "Régler tous les effets": "Ajustar todos os efeitos", "Appliquer à tous": "Aplicar a todos", "Ne pas changer": "Não mudar", "Réglages fins": "Ajustes finos", "Minuterie du sapin": "Timer da árvore", "Allumer et éteindre tous les jours": "Acender e apagar todos os dias", "Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).": "Funciona mesmo com o app fechado, para o show. Ao vivo, use os horários (aba Ajustes).", "La minuterie est réglée dans le sapin.": "O timer está ajustado na árvore.", "La minuterie du sapin est arrêtée.": "O timer da árvore está desligado.", "choisis deux heures différentes": "escolha dois horários diferentes", "la guirlande n'a pas gardé la minuterie": "a guirlanda não guardou o timer", "Un spectacle": "Um show", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Réglages.": "Ao abrir, no máximo uma vez por dia, o app lê no GitHub o número da última versão. Nada seu é enviado. Você pode desmarcar aqui ou depois na aba Ajustes.", "Costumes de Noël": "Fantasias de Natal", "Pull de Noël": "Suéter de Natal", "Gyroscope": "Giroscópio", "Sucette géante": "Pirulito gigante", "Sapin enneigé": "Árvore nevada", "Bougie géante": "Vela gigante", "Largeur de la ceinture": "Largura do cinto", "Nombre de motifs": "Número de motivos", "Hauteur des rangs": "Altura das fileiras", "Hauteur de la flamme": "Altura da chama", "Largeur des anneaux": "Largura dos anéis", "Largeur des bandes": "Largura das faixas", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.": "Para tudo, como «Forçar parada»: motor, notificação e horários. Um show guardado na árvore continua; para dar horários a ele, use o timer da árvore.", "1. Les effets": "1. Os efeitos", "2. L'envoi": "2. O envio", "# films sur #": "# filmes de #", "# film sur #": "# filme de #", "Sans transitions, il en tiendrait plus.": "Sem transições, caberiam mais.", "En direct": "Ao vivo", "Dans le sapin": "Na árvore", "Joué par le téléphone : l'appli doit rester ouverte.": "Tocado pelo celular: o app precisa ficar aberto.", "Joué par le sapin tout seul : tu peux fermer l'appli.": "Tocado só pela árvore: você pode fechar o app.", "Lancer depuis le téléphone": "Iniciar pelo celular", "Lancer dans le sapin": "Iniciar na árvore", "Le sapin joue son spectacle": "A árvore está tocando seu show", "Aucune guirlande : touche ici pour la chercher ›": "Nenhuma guirlanda: toque aqui para procurar ›", "Mes spectacles": "Meus shows", "Nom du spectacle": "Nome do show", "Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.": "Guarda a lista abaixo no app, sem enviá-la à árvore. Um nome já usado é substituído.", "✓ Affiché": "✓ Exibido", "Ouvrir": "Abrir", "Remplace la liste : appuie encore": "Substitui a lista: toque de novo", "Supprimer ?": "Excluir?", "Aucun spectacle enregistré.": "Nenhum show salvo.", "Spectacle #": "Show #", "# effets": "# efeitos", "# effet": "# efeito", "Sapin pompette": "Árvore alegrinha", "Mèche allumée": "Pavio aceso", "Force du tangage": "Força do balanço", "Grosseur de la mèche": "Espessura do pavio", "Sapinova, le jeu": "Sapinova, o jogo", "🎮 Jouer à Sapinova": "🎮 Jogar Sapinova", "Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.": "Quando a árvore está ao vivo, ela reage à sua partida. Senão, o Sapin Studio fecha para dar lugar ao jogo.", "C'est toi ou c'est mes LED qui chauffent ?": "É você ou são meus LEDs que esquentaram?", "Je perds mes aiguilles pour toi.": "Perco minhas agulhas por você.", "Toutes mes lumières, et je ne brille que pour toi.": "Tantas luzes, e só brilho para você.", "Reste, je suis libre jusqu'à l'Épiphanie.": "Fique, estou livre até o Dia de Reis.", "Bon, on joue ?": "E aí, vamos jogar?", "Enregistrer l'effet en cours": "Salvar o efeito atual", "Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.": "Escolhe entre Meus efeitos (pelo menos um efeito salvo), sem passar da duração máxima nem da memória das guirlandas.", "💾 Enregistrer l'effet affiché": "💾 Salvar o efeito exibido", "💾 Enregistrer l'effet en cours de lecture": "💾 Salvar o efeito em reprodução", "💾 Enregistrer l'effet que je règle": "💾 Salvar o efeito que ajusto", "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.": "Nada por enquanto. Toque em 💾 no topo, ao lado do nome do efeito.", "Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.": "Adicione o efeito atual ou os de Meus efeitos. Para guardar um, toque em 💾 no topo.", "garde d'abord des effets avec 💾, en haut. Les effets musicaux ne comptent pas": "guarde antes efeitos com 💾, no topo. Os efeitos musicais não contam"}, "en": {"Bandes de couleurs": "Color bands", "Spirale": "Spiral", "Phare tournant": "Rotating beacon", "Anneaux du centre": "Center rings", "Vague qui remplit": "Filling wave", "Grosse vague": "Big wave", "Dégradé qui défile": "Scrolling gradient", "Respiration": "Breathing", "Rideau de scène": "Stage curtain", "Guirlandes empilées": "Stacked garlands", "Plasma": "Plasma", "Scintillements": "Twinkles", "Cascade scintillante": "Sparkling cascade", "Neige": "Snow", "Congère de neige": "Snowdrift", "Illumination du sapin": "Tree lighting", "Bougies": "Candles", "Feu": "Fire", "Feux d'artifice": "Fireworks", "Compte à rebours": "Countdown", "Poussière de fée": "Fairy dust", "Lucioles": "Fireflies", "Tornade enchantée": "Enchanted tornado", "Double hélice": "Double helix", "Comètes magiques": "Magic comets", "Papillon": "Butterfly", "Vitrail": "Stained glass", "Lampe à lave": "Lava lamp", "Onde de choc": "Shockwave", "Aurore boréale": "Northern lights", "Galaxie": "Galaxy", "Kaléidoscope": "Kaleidoscope", "Éclairs": "Lightning", "Pluie de météores": "Meteor shower", "Bulle voyageuse": "Traveling bubble", "Bulles qui éclatent": "Popping bubbles", "Cœurs qui montent": "Rising hearts", "Cœur battant": "Beating heart", "Citrouilles": "Pumpkins", "Chauves-souris": "Bats", "Fantômes": "Ghosts", "Feuilles d'automne": "Autumn leaves", "Confettis": "Confetti", "Ballons": "Balloons", "Gâteau d'anniversaire": "Birthday cake", "Fusées de fête": "Party rockets", "Boule disco": "Disco ball", "Égaliseur": "Equalizer", "Ola du stade": "Stadium wave", "Océan": "Ocean", "Fleurs qui éclosent": "Blooming flowers", "Sucre d'orge": "Candy cane", "Cadeaux": "Presents", "Lames tournantes": "Spinning blades", "Gyroscope fou": "Crazy gyroscope", "Damier 3D": "3D checkerboard", "Culbuto": "Tumbler", "Balles rebondissantes": "Bouncing balls", "Tremblement de terre": "Earthquake", "Machine à laver": "Washing machine", "Big bang": "Big bang", "Trou noir": "Black hole", "Glitch": "Glitch", "Ascenseurs fous": "Crazy elevators", "Gelée tremblotante": "Wobbly jelly", "Laser éventail": "Laser fan", "Laser balayage": "Laser sweep", "Lasers croisés": "Crossed lasers", "Laser show": "Laser show", "Pluie de lasers": "Laser rain", "Projecteurs": "Spotlights", "Basses": "Bass", "Bandes en sens inverse": "Opposite-way bands", "Spirales contraires": "Counter spirals", "Petits serpents": "Little snakes", "Pluie numérique": "Digital rain", "Ping-pong de lumière": "Light ping-pong", "Boule à facettes": "Mirror ball", "Stroboscope": "Strobe", "Tunnel de lumière": "Light tunnel", "Spectre musical": "Music spectrum", "Pulsations": "Pulses", "Flash au rythme": "Beat flash", "Niveau de volume": "Volume meter", "Formes": "Shapes", "Noël": "Christmas", "Magie": "Magic", "Fêtes & saisons": "Parties & seasons", "Déjantés 3D": "Crazy 3D", "Boîte de nuit": "Nightclub", "Musique": "Music", "Bas vers haut": "Bottom to top", "Haut vers bas": "Top to bottom", "Gauche vers droite": "Left to right", "Droite vers gauche": "Right to left", "Arrière vers avant": "Back to front", "Avant vers arrière": "Front to back", "Diagonale": "Diagonal", "Du centre vers l'extérieur": "Center outward", "Autour du sapin": "Around the tree", "Fondu": "Fade", "Balayage vers le haut": "Sweep up", "Balayage vers le bas": "Sweep down", "Balayage gauche-droite": "Sweep left-right", "Balayage arrière-avant": "Sweep back-front", "Spirale magique": "Magic spiral", "Depuis le centre": "From the center", "Étincelles magiques": "Magic sparks", "Passage par le noir": "Through black", "Éclair blanc": "White flash", "Pixels aléatoires": "Random pixels", "Aucune": "None", "En bas": "Bottom", "Au centre": "Center", "En haut": "Top", "À gauche": "Left", "À droite": "Right", "En bas et en haut": "Bottom and top", "Les deux coins du bas": "Both bottom corners", "Ajouter la lumière": "Add the light", "Poser par-dessus": "Lay on top", "Luminosité au rythme": "Brightness follows the beat", "Vitesse selon le volume": "Speed follows the volume", "Luminosité et vitesse": "Brightness and speed", "Anneaux à chaque temps fort": "Rings on every beat", "Calme la torsion": "Calm the twist", "Densité des boules": "Ball density", "Douceur du bord": "Edge softness", "Durée de chaque éclair": "Length of each flash", "Envergure": "Wingspan", "Faisceaux par source": "Beams per source", "Fondu entre les bandes": "Fade between bands", "Force des secousses": "Shake strength", "Hauteur de la lumière": "Light height", "Hauteur des colonnes": "Column height", "Hauteur des flammes": "Flame height", "Hauteur du rideau": "Curtain height", "Hauteur maximale": "Maximum height", "Largeur de la ola": "Wave width", "Largeur de la vague": "Wave width", "Largeur des anneaux (100 = collés)": "Ring width (100 = touching)", "Largeur des bandes (100 = collées)": "Band width (100 = touching)", "Largeur des bras": "Arm width", "Largeur des couleurs": "Color width", "Largeur des faisceaux": "Beam width", "Largeur des faisceaux (100 = collés)": "Beam width (100 = touching)", "Largeur des flammes": "Flame width", "Largeur des pixels": "Pixel width", "Largeurs qui changent au hasard": "Widths that change randomly", "Longueur de la cascade": "Cascade length", "Longueur de la traîne": "Trail length", "Longueur de la traînée": "Trail length", "Longueur des serpents": "Snake length", "Longueur des traits": "Streak length", "Longueur des traînées": "Trail length", "Nombre d'anneaux": "Number of rings", "Nombre d'explosions": "Number of explosions", "Nombre d'étages": "Number of tiers", "Nombre de balles": "Number of balls", "Nombre de ballons": "Number of balloons", "Nombre de bandes": "Number of bands", "Nombre de bougies": "Number of candles", "Nombre de branches": "Number of branches", "Nombre de bras": "Number of arms", "Nombre de bulles": "Number of bubbles", "Nombre de cadeaux": "Number of presents", "Nombre de cercles": "Number of circles", "Nombre de chauves-souris": "Number of bats", "Nombre de citrouilles": "Number of pumpkins", "Nombre de colonnes": "Number of columns", "Nombre de comètes": "Number of comets", "Nombre de couleurs en rond": "Number of colors in the circle", "Nombre de couloirs": "Number of lanes", "Nombre de cœurs": "Number of hearts", "Nombre de disques": "Number of discs", "Nombre de faisceaux": "Number of beams", "Nombre de fantômes": "Number of ghosts", "Nombre de feuilles": "Number of leaves", "Nombre de fleurs": "Number of flowers", "Nombre de flocons": "Number of flakes", "Nombre de fusées": "Number of rockets", "Nombre de fées": "Number of fairies", "Nombre de lames": "Number of blades", "Nombre de lucioles": "Number of fireflies", "Nombre de morceaux": "Number of pieces", "Nombre de météores": "Number of meteors", "Nombre de projecteurs": "Number of spotlights", "Nombre de quartiers": "Number of segments", "Nombre de serpents": "Number of snakes", "Nombre de torsades": "Number of twists", "Nombre de tours": "Number of turns", "Nombre de tranches": "Number of slices", "Part de facettes allumées": "Share of lit facets", "Profondeur (100 = jusqu'au noir)": "Depth (100 = down to black)", "Quantité d'éclats": "Amount of sparks", "Quantité d'étoiles": "Amount of stars", "Quantité de confettis": "Amount of confetti", "Quantité de traits": "Amount of streaks", "Rythme des éclairs": "Flash rate", "Scintillement des boules": "Ball twinkle", "Taille de la bulle": "Bubble size", "Taille de la galaxie": "Galaxy size", "Taille des ailes": "Wing size", "Taille des balles": "Ball size", "Taille des ballons": "Balloon size", "Taille des boules": "Ball size", "Taille des bulles": "Bubble size", "Taille des cadeaux": "Present size", "Taille des cases": "Square size", "Taille des chiffres": "Digit size", "Taille des citrouilles": "Pumpkin size", "Taille des confettis": "Confetti size", "Taille des couches": "Layer size", "Taille des cœurs": "Heart size", "Taille des explosions": "Explosion size", "Taille des facettes": "Facet size", "Taille des fantômes": "Ghost size", "Taille des feuilles": "Leaf size", "Taille des flammes": "Flame size", "Taille des flocons": "Flake size", "Taille des gerbes": "Burst size", "Taille des lucioles": "Firefly size", "Taille des motifs": "Pattern size", "Taille des météores": "Meteor size", "Taille des points": "Dot size", "Taille des ronds": "Circle size", "Taille des taches": "Blob size", "Taille des vagues": "Wave size", "Taille des zones qui flashent": "Size of flashing areas", "Taille des étoiles": "Star size", "Taille du cœur": "Core size", "Taille du gâteau": "Cake size", "Torsion": "Twist", "Écart des spirales": "Spiral spacing", "Écart entre les bandes": "Gap between bands", "Écart entre les tours": "Gap between turns", "Épaisseur de l'onde": "Wave thickness", "Épaisseur de l'éclair": "Bolt thickness", "Épaisseur des anneaux": "Ring thickness", "Épaisseur des brins": "Strand thickness", "Épaisseur des cercles": "Circle thickness", "Épaisseur des disques": "Disc thickness", "Épaisseur des joints noirs": "Black joint thickness", "Épaisseur des lames": "Blade thickness", "Épaisseur des ondes": "Wave thickness", "Allumer sur le sapin": "Turn on the tree", "● Allumé sur le sapin (toucher pour arrêter)": "● On the tree (tap to stop)", "Calques (effets superposés)": "Layers (stacked effects)", "Mélange": "Blend", "Retirer": "Remove", "Effet": "Effect", "Couleurs": "Colors", "Autre": "Other", "Supprimer": "Delete", "Supprimer cette couleur": "Delete this color", "Couleur sur mesure": "Custom color", "Plus ou moins de blanc": "More or less white", "Tout en arc-en-ciel": "Everything rainbow", "Réglages": "Settings", "🎲 Aléatoire pour cet effet": "🎲 Randomize this effect", "Point de départ": "Starting point", "Orientation": "Direction", "Fond (derrière l'effet)": "Background (behind the effect)", "Couleur des scintillements": "Sparkle color", "Garder cet effet": "Keep this effect", "⭐ Enregistrer": "⭐ Save", "Effets où le hasard pioche": "Effects the randomizer picks from", "Tous": "All", "Aucun": "None", "Choisir effet par effet": "Choose effect by effect", "Style": "Style", "Calques par effet": "Layers per effect", "🎲 Un effet au hasard": "🎲 One random effect", "Créer un spectacle au hasard": "Create a random show", "Nombre d'effets": "Number of effects", "Durées automatiques": "Automatic durations", "Secondes par effet": "Seconds per effect", "Créer et lancer": "Create and play", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Replaces the current playlist. Durations vary around the chosen value.", "💾 Enregistrer ce spectacle": "💾 Save this show", "Mode DJ automatique": "Automatic DJ mode", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Groups the DJ picks from (none = all effects):", "Le sapin écoute la musique": "The tree listens to the music", "🎤 Écouter la musique": "🎤 Listen to the music", "■ Arrêter l’écoute": "■ Stop listening", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "The phone listens with its microphone: put it near the speaker. Keep this page open and the screen on. Effects of the \"Music\" family follow the beat; without a microphone they play a demo beat.", "Sensibilité": "Sensitivity", "Tous les effets": "All effects", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "\"All effects\": the light and/or speed of any effect follows the music.", "Mes effets enregistrés": "My saved effects", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Favorites: general effects · 🎵 Music favorites: effects reserved for music moods. Both selections are available in Random and in DJ mode.", "⏮ Précédent": "⏮ Previous", "▶ Lancer": "▶ Play", "Suivant ⏭": "Next ⏭", "En boucle": "Loop", "Stop": "Stop", "💾 Enregistrer l'effet en cours": "💾 Save the current effect", "Durée (secondes)": "Duration (seconds)", "Ajouter l'effet en cours": "Add the current effect", "Même durée pour tous": "Same duration for all", "Appliquer": "Apply", "🔀 Mélanger la liste": "🔀 Shuffle the list", "🎲 Transitions au hasard": "🎲 Random transitions", "💾 Enregistrer la liste": "💾 Save the list", "Mes listes enregistrées": "My saved lists", "Les effets de la liste": "Effects in the list", "Chercher mes guirlandes": "Search for my garlands", "Ajouter": "Add", "Luminosité": "Brightness", "Inverser haut et bas": "Flip top and bottom", "Inverser avant et arrière": "Flip front and back", "Diagnostic": "Diagnostics", "Effets": "Effects", "Hasard": "Random", "Mes effets": "My effects", "Liste": "List", "Guirlandes": "Garlands", "Nom de la liste": "List name", "ou adresse IP": "or IP address", "+ Calque": "+ Layer", "+ Liste": "+ List", "Accélérations sur les basses": "Speed-ups on the bass", "Ambiance : calme ← → dynamique": "Mood: calm ← → lively", "Aucun effet dans cette sélection.": "No effect in this selection.", "Aucune liste enregistrée.": "No saved list.", "Changements de couleurs sur les drops": "Color changes on drops", "Choisis au moins un effet.": "Pick at least one effect.", "Favoris musique": "Music favorites", "Mes favoris": "My favorites", "Flashs généraux sur les basses": "General flashes on the bass", "Luminosité du fond (0 = éteint)": "Background brightness (0 = off)", "Luminosité sur les temps forts": "Brightness on strong beats", "Marche arrière sur les gros drops": "Reverse on big drops", "Mouvement au tempo (à-coups sur chaque temps)": "Movement to the tempo (jerks on every beat)", "Probabilité de scintillement": "Sparkle probability", "Ralentis sur les gros drops": "Slow-motion on big drops", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Nothing yet. In Effects, tap \"Save\".", "Scintillements ajoutés": "Added sparkles", "Scintillements dans … des effets": "Sparkles in … of the effects", "Transition quand la liste reboucle": "Transition when the list loops", "Transitions : douces ← → vives": "Transitions: soft ← → sharp", "Vitesse des effets": "Effect speed", "DJ arrêté.": "DJ stopped.", "en attente de musique (ambiance douce)": "waiting for music (soft mood)", "■ Arrêter le mode DJ": "■ Stop DJ mode", "🤖 Lancer le mode DJ": "🤖 Start DJ mode", "★ Favori": "★ Favorite", "☆ Favori": "☆ Favorite", "★ Favoris": "★ Favorites", "🎵 Ajouter aux favoris musique": "🎵 Add to music favorites", "🎵 Retirer des favoris musique": "🎵 Remove from music favorites", "⭐ Mes favoris": "⭐ My favorites", "🎵 Favoris musique": "🎵 Music favorites", "✓ Enregistré dans Mes effets": "✓ Saved in My effects", "Programme arrêté sur le téléphone.": "The program stopped on the phone.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "The engine is stopped. Close and reopen the app.", "intense": "intense", "calme": "calm", "Calme": "Calm", "Dynamique": "Lively", "Spectacle au hasard": "Random show", "Ma liste": "My list", "Ma spirale": "My spiral", "Aide": "Help", "Langue": "Language", "Fermer": "Close", "Que fait cet effet ?": "What does this effect do?", "Appuie sur Chercher mes guirlandes.": "Tap Search for my garlands.", "Aucune guirlande connectée.": "No garland connected.", "Recherche en cours (jusqu'à 20 secondes)...": "Searching (up to 20 seconds)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "No garland found. Check the Wi-Fi.", "Connecte d'abord une guirlande.": "Connect a garland first.", "Réglages importés.": "Settings imported.", "Fréquence des changements d'effet": "How often effects change", "Vitesse": "Speed", "Arc-en-ciel": "Rainbow", "maximum": "maximum", "En cours": "Now playing", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Tip: to keep the screen on during music, turn on “Stay awake” in Android's developer options (the screen stays on while the phone is charging), or use a Play Store app that keeps the screen on. More details in the help ❓.", "Plages horaires": "Schedule", "Activer les plages horaires": "Enable schedule", "Luminosité de nuit": "Night brightness", "Jour": "Day", "Nuit": "Night", "Éteint": "Off", "+ Ajouter une plage": "+ Add a slot", "à": "to", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Day: normal brightness. Night: reduced brightness. Off: the tree stays dark. Outside any slot, day mode applies. Slots turn the tree on and off by themselves.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "The microphone starts automatically with DJ mode and stops with it.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "On the bass: general flashes and speed-ups. On big drops: slow-motion, reverse, color and effect changes. Sparkles do not depend on the bass: at 0% there are none, otherwise bursts of flashy dots appear at random. Without a microphone, the DJ stays in a soft mood.", "Neige qui s'accumule": "Piling snow", "Sablier liquide": "Liquid hourglass", "Sablier de sable": "Sand hourglass", "Tetris": "Tetris", "Nombre de filets": "Number of streams", "Épaisseur du filet": "Stream thickness", "Taille du sablier": "Hourglass size", "Épaisseur de la neige": "Snow thickness", "Nombre de gouttes": "Number of drops", "Largeur des ondulations": "Ripple width", "Taille des ondulations": "Ripple size", "Vague douce": "Soft wave", "Vers le centre": "Toward the center", "Persiennes": "Blinds", "Rideau qui s'ouvre": "Opening curtain", "Cascade de colonnes": "Column cascade", "Flash coloré": "Color flash", "Bandes alternées": "Alternating bands", "Anneau lumineux": "Glowing ring", "Durée moyenne d'un effet": "Average effect duration", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Day: normal brightness. Night: reduced brightness. Outside the slots, the tree is off. The slots turn the tree on and off by themselves.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Groups the DJ picks from (none = all effects)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "DJ mode: keep the phone screen on and the app open, otherwise the music is no longer heard and the lights freeze. Read the help (❓ Help button on the tree) or the README for tips.", "OK, lancer le mode DJ": "OK, start DJ mode", "Lire l'aide": "Read the help", "Télécommande": "Remote control", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Allow control from another device on the same Wi-Fi", "Code à 4 chiffres": "4-digit code", "Enregistrer le code": "Save code", "Adresse à ouvrir :": "Address to open:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "On the other device (iPhone, tablet, computer), open the address in the browser and type the code. This phone must stay on with the app open. Only turn on remote control on a Wi-Fi you trust.", "Version": "Version", "Rechercher une mise à jour": "Check for updates", "Vérification en cours…": "Checking…", "Tu as la dernière version.": "You have the latest version.", "Impossible de vérifier (pas de connexion ?).": "Could not check (no connection?).", "Nouvelle version disponible :": "New version available:", "Ouvrir la page de téléchargement": "Open the download page", "secondes": "seconds", "Réduire": "Collapse", "Aperçu": "Preview", "Douceur des scintillements": "Sparkle softness", "Au hasard": "Random", "Balayage": "Sweep", "Vague": "Wave", "Mélangées": "Mixed", "L'une après l'autre": "One after another", "Liste de lecture": "Playlist", "Mode DJ": "DJ mode", "Sans changement": "No change", "Cette plage empiète sur une autre plage.": "This slot overlaps another slot.", "Le début et la fin sont identiques.": "Start and end are the same.", "Durée totale :": "Total duration:", "Code actuel :": "Current code:", "Code enregistré": "Code saved", "Effets et listes": "Effects and lists", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Export your effects and lists to a file to back them up or share them, and import them on another phone.", "Exporter mes favoris": "Export my favorites", "Exporter la liste en cours": "Export the current list", "Exporter mes listes enregistrées": "Export my saved lists", "Importer un fichier": "Import a file", "Import terminé.": "Import done.", "Fichier non reconnu.": "File not recognized.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Designed by Claude, an AI, at the request of a stubborn human who wanted a tree that blinks better than the neighbors'.", "Luminosité de l'effet": "Effect brightness", "Écoulement": "Flow", "Filet": "Stream", "Gouttes": "Drops", "Épaisseur du filet ou des gouttes": "Stream thickness or drop size", "Couleur fixe": "Solid color", "Fondu entre les couleurs": "Blend between colors", "Respiration (0 = parfaitement fixe)": "Breathing (0 = perfectly still)", "Allumer automatiquement au démarrage": "Turn on automatically at startup", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "When the app starts, the tree turns back on by itself with what was playing before (list or DJ mode). If the schedule is on, it decides instead.", "Sauvegarde complète": "Full backup", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "One single file with your effects, favorites, lists, schedule, DJ settings and garlands, to switch phones or get everything back after a reinstall. The remote control code is not included.", "Sauvegarder tout": "Back up everything", "Restaurer une sauvegarde": "Restore a backup", "Ça remplace tout : touche encore pour confirmer": "This replaces everything: tap again to confirm", "Sauvegarde restaurée.": "Backup restored.", "Fichier de sauvegarde non reconnu.": "Backup file not recognized.", "Générateur de GIF": "GIF generator", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Create an animated GIF to send to the Twinkly app.", "Ouvrir le générateur de GIF": "Open the GIF generator", "Lun": "Mon", "Mar": "Tue", "Mer": "Wed", "Jeu": "Thu", "Ven": "Fri", "Sam": "Sat", "Dim": "Sun", "Dupliquer": "Duplicate", "Du centre vers les côtés": "From the center outwards", "Des côtés vers le centre": "From the sides to the center", "De haut en bas": "Top to bottom", "De bas en haut": "Bottom to top", "De gauche à droite": "Left to right", "De droite à gauche": "Right to left", "Ambiance rapide": "Quick mood", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tap a mood: the tree turns on and the lights play in a loop for hours.", "Passer": "Skip", "Nouvel An": "New Year", "Halloween": "Halloween", "Fête": "Party", "Aléatoire": "Random", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "DJ mode listens to the music with the phone's microphone. Set the sensitivity:", "Bienvenue dans Sapin Studio": "Welcome to Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "I'm looking for your garlands on the network. This phone must be connected to the same Wi-Fi as the garlands.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Warning: light effects (lightning, strobe, fast blinking) can affect people who are sensitive to flashing lights or prone to photosensitive epilepsy.", "J'ai compris, on commence": "Understood, let's start", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Effects in the Music family react to sound: they use the phone's microphone. Allow the microphone when asked, and keep the phone screen on while it plays: if the screen turns off, the microphone stops and these effects stop moving.", "Journal de l'appli": "App log", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Unexpected stops of the app and lost connections with the garlands, to understand what happened.", "Exporter": "Export", "Vider": "Clear", "Touche encore pour vider": "Tap again to clear", "Aucun événement pour l'instant.": "No events yet.", "Rechercher automatiquement les mises à jour": "Check for updates automatically", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "At launch, at most once a day, the app reads the latest version number on GitHub. Nothing about you is sent. This is the app's only internet connection.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "At launch, at most once a day, the app reads the latest version number on GitHub. Nothing about you is sent. You can untick it here or later in the Garlands tab.", "Télécharger": "Download", "Eau qui remplit": "Filling water", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Schedules take priority: the mood plays during a slot and stops when it ends.", "Images par seconde envoyées": "Frames per second sent", "Connexion": "Connection", "Automatismes": "Automation", "Sauvegardes": "Backups", "Outils et version": "Tools and version", "Scintillements dans": "Twinkles in", "des effets": "of effects", "Luminosité globale": "Global brightness", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "Night brightness only applies with schedules (Night mode).", "Tester la fluidité (10 s)": "Test smoothness (10 s)", "Largeur des comètes": "Comet width", "Largeur de l'ondulation": "Ripple width", "Taille de l'explosion": "Explosion size", "Spéciaux": "Specials", "auto": "auto", "Mesure approximative.": "Approximate measurement.", "Allume d'abord le sapin, puis relance le test.": "Turn the tree on first, then run the test again.", "Mesure en cours :": "Measuring:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Both the phone and the network show hiccups.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "The problem seems to come from the phone: it sends frames irregularly.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "The problem seems to come from the network: the garlands answer badly or slowly.", "Tout va bien : l'envoi est régulier.": "All good: sending is steady.", "Plus longue pause :": "Longest pause:", "cadence :": "rate:", "images par seconde (objectif": "frames per second (target", "réponse des guirlandes :": "garland response:", "aucune": "none", "erreurs réseau :": "network errors:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 by default, which is what the garlands usually announce. Higher usually gains nothing and makes the phone work harder; lower makes fast movements less smooth. If the tree stutters, try several values.", "Compte à rebours automatique le 31 décembre": "Automatic countdown on December 31", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "On December 31 at 11:59:50 pm, the tree shows 10, 9, 8… and ends on the fireworks at exactly midnight, even if it was off. Then it goes back to what it was doing. The app must stay open.", "Effet précédent": "Previous effect", "Effet suivant": "Next effect", "Éteindre dans": "Turn off in", "Lancer": "Start", "Annuler": "Cancel", "Extinction dans": "Turning off in", "Télécommande avec cette application": "Use this app as a remote control", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Tick this on the phone that acts as the remote, not on the one driving the tree. The app no longer runs the engine: it opens the other phone's remote control (address and code are shown in that phone's Remote control block), and the notification buttons control that same phone.", "Adresse, ex. http://192.168.1.20:8170": "Address, e.g. http://192.168.1.20:8170", "Utiliser": "Use", "Disponible seulement dans l'appli Android.": "Only available in the Android app.", "Écris l'adresse et le code à 4 chiffres.": "Enter the address and the 4-digit code.", "Du centre vers le haut et le bas": "From the center to top and bottom", "Du haut et du bas vers le centre": "From top and bottom to the center", "Bords adoucis": "Soft edges", "Le mouvement glisse d'une LED à l'autre au lieu de sauter.": "Movement glides from one LED to the next instead of jumping.", "images irrégulières :": "uneven frames:", "Magie 3D": "3D magic", "Dragon de lumière": "Dragon of light", "Planètes": "Planets", "Portail magique": "Magic portal", "Phénix": "Phoenix", "Baguette magique": "Magic wand", "Étoile du sommet": "Treetop star", "Givre magique": "Magic frost", "Ballet de fées": "Fairy ballet", "Ruban enchanté": "Enchanted ribbon", "Toile de lumière": "Web of light", "Tour de lumière": "Tower of light", "Manège enchanté": "Enchanted carousel", "Nombre de dragons": "Number of dragons", "Longueur du dragon": "Dragon length", "Nombre de planètes": "Number of planets", "Taille des planètes": "Planet size", "Épaisseur de l'anneau": "Ring thickness", "Taille du point lumineux": "Size of the light point", "Nombre de cristaux": "Number of crystals", "Nombre de brins": "Number of strands", "Nombre de chevaux": "Number of horses", "Taille des chevaux": "Horse size", "Intensité des couleurs": "Colour intensity", "Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.": "Removes the white hidden in pale colours, on the tree only. True white stays white.", "Train de Noël": "Christmas train", "Essaim d'étoiles": "Swarm of stars", "Longueur du train": "Train length", "Cadence automatique, réglée sur tes guirlandes :": "Automatic frame rate, matched to your garlands:", "images par seconde": "frames per second", "envoi en un seul bloc :": "sent in a single block:", "oui": "yes", "non": "no", "Mode d'envoi (pour comparer)": "Sending mode (to compare)", "A · Petites pauses": "A · Short pauses", "B · Une guirlande après l'autre": "B · One garland after the other", "C · Tout d'un bloc": "C · All in one block", "envoi rapide : actif": "fast sending: on", "envoi rapide : inactif": "fast sending: off", "morceau le plus en retard :": "latest part:", "Spectacle dans le sapin": "Show stored in the tree", "Les guirlandes gardent tes effets en petites boucles et les jouent toutes seules, sans téléphone ni Wi-Fi.": "The garlands keep your effects as short loops and play them by themselves, without phone or Wi-Fi.", "Enregistrer dans le sapin": "Save to the tree", "Lancer le spectacle": "Start the show", "Revenir au direct": "Back to live", "L'effet en cours": "Current effect", "Boucle (secondes)": "Loop (seconds)", "Joue pendant (secondes)": "Plays for (seconds)", "Boucles :": "Loops:", "Le spectacle est dans le sapin, tu peux fermer l'appli.": "The show is in the tree, you can close the app.", "Le spectacle joue, tu peux fermer l'appli.": "The show is playing, you can close the app.", "Il faut vider la mémoire des guirlandes. Les effets mis par l'appli Twinkly seront effacés aussi.": "The garlands' memory must be cleared. Effects stored by the Twinkly app will be erased too.", "Tout effacer et enregistrer": "Erase all and save", "Arrêter le spectacle": "Stop the show", "Effacer la mémoire": "Clear the memory", "Efface aussi les effets Twinkly : appuie encore": "Also erases Twinkly effects: tap again", "Le spectacle est arrêté, il reste dans la mémoire.": "The show is stopped, it stays in the memory.", "La mémoire des guirlandes est vide.": "The garlands' memory is empty.", "Fermer complètement l'appli": "Close the app completely", "Appuie encore pour tout fermer": "Tap again to close everything", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer.": "Stops everything, like “Force stop”: engine, notification and schedules. A show stored in the tree keeps playing.", "Transition vers le suivant": "Transition to the next one", "Durée (s)": "Length (s)", "Même transition partout": "Same transition everywhere", "Une transition prend une des 30 places.": "A transition takes one of the 30 slots.", "Places :": "Slots:", "Cyclone": "Cyclone", "Nébuleuse": "Nebula", "Scanner holographique": "Hologram scanner", "Volcan": "Volcano", "Éclipse": "Eclipse", "Cheveux d'ange": "Angel hair", "Sentier d'étoiles": "Star trail", "Guirlande torsadée": "Twisted garland", "Coup de minuit": "Stroke of midnight", "Bouquet final": "Grand finale", "Cœur de lave": "Lava core", "Pluie rebondissante": "Bouncing rain", "Largeur du tourbillon": "Whirl width", "Taille des nuages": "Cloud size", "Épaisseur du plan": "Plane thickness", "Nombre de coulées": "Number of lava flows", "Taille des projections": "Size of the sparks", "Taille de la lune": "Moon size", "Nombre de fils": "Number of strands", "Épaisseur des fils": "Strand thickness", "Largeur du sentier": "Trail width", "Largeur de la guirlande": "Garland width", "Largeur de l'onde": "Wave width", "Quantité de braises": "Amount of embers", "Quantité de gouttes": "Amount of drops", "Taille des gouttes": "Drop size", "Nombre de boules": "Number of baubles", "Effets du spectacle": "Effects in the show", "✏️ Renommer": "✏️ Rename", "Valider": "OK", "Plus de choix": "More options", "Technique": "Technical", "boucle": "loop", "joue": "plays", "Créer une liste au hasard": "Create a random list", "💾 Enregistrer cette liste": "💾 Save this list", "Liste au hasard": "Random list", "Mâchoires": "Jaws of color", "Quart de tour": "Quarter turn", "Moitié-moitié": "Half and half", "Flèches géantes": "Giant arrows", "Étoile tournante": "Spinning star", "Nombre de dents": "Number of teeth", "Taille des dents": "Teeth size", "Largeur de l'éclat": "Flash width", "Hauteur des pointes": "Point height", "Largeur des branches": "Arm width", "Sablier lumineux": "Hourglass of light", "Rencontre des spirales": "Meeting spirals", "Coffre-fort": "Combination safe", "Cathédrale de lumière": "Cathedral of light", "Tressage géant": "Giant braid", "Tourbillon montant": "Rising whirlpool", "Couronnes tournantes": "Spinning crowns", "Torsion géante": "Giant twist", "Quantité de grains": "Amount of grains", "Taille des grains": "Grain size", "Inclinaison": "Tilt", "Enroulement": "Winding", "Vitesse des anneaux": "Ring speed", "Nombre de piliers": "Number of pillars", "Épaisseur des piliers": "Pillar thickness", "Nombre de rubans": "Number of ribbons", "Nombre de vagues": "Number of waves", "Nombre de couronnes": "Number of crowns", "Force de la torsion": "Twist strength", "Effets musicaux": "Music effects", "✓ Effets musicaux": "✓ Music effects", "✓ Tous": "✓ All", "Effets où le DJ pioche": "Effects the DJ picks from", "🎲 Spectacle au hasard": "🎲 Random show", "Pioche dans tes effets enregistrés, sans dépasser la durée maximum ni la mémoire des guirlandes.": "Picks from your saved effects, within the maximum length and the garlands' memory.", "Durée maximum (minutes)": "Maximum length (minutes)", "Créer le spectacle": "Create the show", "Remplace la liste actuelle : appuie encore": "Replaces the current list: tap again", "choisi": "chosen", "Ajusté pour finir l'effet, sans le couper au milieu.": "Adjusted so the effect finishes, never cut in the middle.", "Mémoire des guirlandes :": "Garlands' memory:", "maximum inconnu (connecte les guirlandes)": "maximum unknown (connect the garlands)", "Spectacle au hasard prêt. Vérifie la liste, puis enregistre-la dans le sapin.": "Random show ready. Check the list, then save it to the tree.", "Fusée": "Rocket", "Pendule géant": "Giant pendulum", "Ressort": "Spring", "Course-poursuite": "Chase", "Marée": "Tide", "Avalanche": "Avalanche", "Coups de pinceau": "Brush strokes", "Taille de la flamme": "Flame size", "Taille de la masse": "Mass size", "Force de l'écrasement": "Squash strength", "Longueur des blocs": "Block length", "Force de la houle": "Swell strength", "Largeur du pinceau": "Brush width", "Jouer": "Play", "Transitions": "Transitions", "images": "frames", "Le maximum": "As many as possible", "Un nombre précis": "A set number", "Combien ?": "How many?", "Mémoire et limites": "Memory and limits", "Films maximum": "Maximum films", "Mémoire utilisée": "Memory used", "Mesurer la mémoire": "Measure the memory", "Oublier la mesure": "Forget the measurement", "Efface toute la mémoire : appuie encore": "Erases the whole memory: tap again", "Oublier : appuie encore": "Forget: tap again", "Cherche combien de films et d'images chaque guirlande accepte vraiment. Toute la mémoire est effacée ; ta liste d'effets reste ici. Compte quelques minutes.": "Finds out how many films and frames each garland really accepts. The whole memory is erased; your list of effects stays here. Allow a few minutes.", "Échec :": "Failed:", "Garder ce qui est passé et le jouer": "Keep what went through and play it", "Mo": "MB", "Films :": "Films:", "pas encore mesuré": "not measured yet", "Une transition prend un film.": "A transition takes one film.", "Un tour complet :": "One full round:", "Trop de films : enlève un effet ou une transition.": "Too many films: remove an effect or a transition.", "Trop lourd : raccourcis des boucles ou enlève un effet.": "Too heavy: shorten some loops or remove an effect.", "films :": "films:", "ou plus": "or more", "liste de lecture :": "playlist:", "poids :": "size:", "au moins": "at least", "annoncé :": "announced:", "les films acceptés se lancent bien": "the accepted films do start", "la guirlande n'a pas confirmé qu'elle joue les films": "the garland did not confirm that it plays the films", "Nombre de films constaté pendant un envoi raté.": "Number of films found during a failed transfer.", "Pas encore mesuré : le nombre de films est réglé sur une valeur d'essai.": "Not measured yet: the number of films is set to a trial value.", "Spectacle au hasard prêt (# sur # effets enregistrés).": "Random show ready (# of # saved effects).", "Tu en voulais #, il faut enregistrer plus d'effets.": "You wanted #: save more effects first.", "Boucles raccourcies à # s pour en faire tenir plus.": "Loops shortened to # s to fit more.", "Ce qui bloque : le nombre de films.": "What limits it: the number of films.", "Ce qui bloque : la mémoire. Des boucles plus courtes en feraient tenir plus.": "What limits it: the memory. Shorter loops would fit more.", "Ce qui bloque : la durée maximum.": "What limits it: the maximum length.", "Vérifie la liste, puis enregistre-la dans le sapin.": "Check the list, then save it to the tree.", "# films demandés, la limite est # : enlève un effet ou une transition": "# films requested, the limit is #: remove an effect or a transition", "les boucles font # s, les guirlandes en gardent # s": "the loops are # s long, the garlands can keep # s", "Envoi du film # sur #": "Sending film # of #", "Les # films sont passés, mais la guirlande ne prend que # films dans sa liste de lecture.": "All # films went through, but the garland only takes # films in its playlist.", "# films sur # sont passés.": "# films out of # went through.", "refus de la guirlande, code #": "refused by the garland, code #", "refus de la guirlande, HTTP #": "refused by the garland, HTTP #", "film refusé, code #": "film refused, code #", "la guirlande a coupé l'envoi": "the garland cut the transfer", "la guirlande refuse même un tout petit film": "the garland refuses even a tiny film", "la guirlande refuse la liste de lecture": "the garland refuses the playlist", "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie.": "The Wi-Fi dropped or the garland no longer answers: try again.", "Même un tout petit film est refusé : c'est le nombre de films qui bloque.": "Even a tiny film is refused: the number of films is the limit.", "L'appli retient # films maximum.": "The app will now use # films at most.", "La mémoire est pleine : un petit film passe encore, c'est le poids qui bloque.": "The memory is full: a tiny film still fits, so the size is the limit.", "Nombre de films : # passés": "Number of films: # so far", "Longueur de la liste de lecture": "Playlist length", "Poids des images : # passées": "Size of the frames: # so far", "Mesure terminée. Le spectacle est à renvoyer dans le sapin.": "Measurement done. Save the show to the tree again.", "Le spectacle joue avec les films passés, tu peux fermer l'appli.": "The show is playing with the films that went through, you can close the app.", "aucun effet ne tient dans cette durée ou cette mémoire": "no effect fits in this length or this memory", "Films joués à la suite": "Films played in a row", "Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.": "Erases the garlands' whole memory; your list of effects stays here. Allow a few minutes.", "# effets, # s sur #": "# effects, # s of #", "# effet, # s sur #": "# effect, # s of #", "# effets, # s": "# effects, # s", "# effet, # s": "# effect, # s", "# films sur #, # s sur #": "# films of #, # s of #", "# film sur #, # s sur #": "# film of #, # s of #", "# films sur #, # s": "# films of #, # s", "# film sur #, # s": "# film of #, # s", "Ton sapin peut jouer # films à la suite, # s au total.": "Your tree can play # films in a row, # s in total.", "Pas encore mesuré.": "Not measured yet.", "Les # films sont passés, mais la guirlande n'en joue que # à la suite.": "All # films went through, but the garland only plays # in a row.", "Films joués à la suite : essai avec #": "Films in a row: trying #", "Favori": "Favorite", "Favori musique": "Music favorite", "Listes": "Lists", "Spectacle": "Show", "Essais": "Tests", "Choisir": "Choose", "Régler": "Adjust", "Mouvement": "Movement", "Calques": "Layers", "Superpose jusqu'à trois effets.": "Stack up to three effects.", "Tu choisis l'effet du calque #": "You are choosing the effect for layer #", "Allumer le sapin": "Turn on the tree", "● Allumé · arrêter": "● On · stop", "✨ Ambiance": "✨ Mood", "Ambiance": "Mood", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.": "⭐ Favorites: general effects · 🎵 Music favorites: effects reserved for music moods. Both are also used in random lists and DJ mode.", "Style du hasard": "Random style", "Un seul effet au hasard": "A single random effect", "Effets de la liste": "Effects in the list", "Modifier la liste": "Edit the list", "Enregistrer": "Save", "Le sapin garde le spectacle en mémoire et le joue tout seul, sans téléphone ni Wi-Fi.": "The tree keeps the show in its memory and plays it by itself, without phone or Wi-Fi.", "La liste": "The list", "Régler tous les effets": "Adjust all effects", "Appliquer à tous": "Apply to all", "Ne pas changer": "Leave as is", "Réglages fins": "Fine settings", "Minuterie du sapin": "Tree timer", "Allumer et éteindre tous les jours": "Turn on and off every day", "Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).": "Works even with the app closed, for the stored show. For live effects, use the schedules instead (Settings tab).", "La minuterie est réglée dans le sapin.": "The timer is set in the tree.", "La minuterie du sapin est arrêtée.": "The tree timer is off.", "choisis deux heures différentes": "choose two different times", "la guirlande n'a pas gardé la minuterie": "the garland did not keep the timer", "Un spectacle": "A show", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Réglages.": "At launch, at most once a day, the app reads the latest version number on GitHub. Nothing about you is sent. You can turn this off here or later in the Settings tab.", "Costumes de Noël": "Christmas costumes", "Pull de Noël": "Christmas jumper", "Gyroscope": "Gyroscope", "Sucette géante": "Giant lollipop", "Sapin enneigé": "Snowy tree", "Bougie géante": "Giant candle", "Largeur de la ceinture": "Belt width", "Nombre de motifs": "Number of patterns", "Hauteur des rangs": "Row height", "Hauteur de la flamme": "Flame height", "Largeur des anneaux": "Ring width", "Largeur des bandes": "Band width", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.": "Stops everything, like “Force stop”: engine, notification and schedules. A show stored in the tree keeps playing; use the tree timer to give it hours.", "1. Les effets": "1. The effects", "2. L'envoi": "2. Sending", "# films sur #": "# films of #", "# film sur #": "# film of #", "Sans transitions, il en tiendrait plus.": "Without transitions, more would fit.", "En direct": "Live", "Dans le sapin": "In the tree", "Joué par le téléphone : l'appli doit rester ouverte.": "Played by the phone: the app must stay open.", "Joué par le sapin tout seul : tu peux fermer l'appli.": "Played by the tree alone: you can close the app.", "Lancer depuis le téléphone": "Play from the phone", "Lancer dans le sapin": "Play in the tree", "Le sapin joue son spectacle": "The tree is playing its show", "Aucune guirlande : touche ici pour la chercher ›": "No garland: tap here to search for it ›", "Mes spectacles": "My shows", "Nom du spectacle": "Show name", "Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.": "Keeps the list below in the app, without sending it to the tree. A name already used is replaced.", "✓ Affiché": "✓ Shown", "Ouvrir": "Open", "Remplace la liste : appuie encore": "Replaces the list: tap again", "Supprimer ?": "Delete?", "Aucun spectacle enregistré.": "No saved show.", "Spectacle #": "Show #", "# effets": "# effects", "# effet": "# effect", "Sapin pompette": "Tipsy tree", "Mèche allumée": "Lit fuse", "Force du tangage": "Sway strength", "Grosseur de la mèche": "Fuse thickness", "Sapinova, le jeu": "Sapinova, the game", "🎮 Jouer à Sapinova": "🎮 Play Sapinova", "Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.": "When the tree plays live, it reacts to your game. Otherwise Sapin Studio closes to make room for the game.", "C'est toi ou c'est mes LED qui chauffent ?": "Is it you, or are my LEDs heating up?", "Je perds mes aiguilles pour toi.": "I'm shedding my needles for you.", "Toutes mes lumières, et je ne brille que pour toi.": "All these lights, and I only shine for you.", "Reste, je suis libre jusqu'à l'Épiphanie.": "Stay, I'm free until Twelfth Night.", "Bon, on joue ?": "So, shall we play?", "Enregistrer l'effet en cours": "Save the current effect", "Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.": "Draws from My effects (at least one saved effect), within the maximum length and the garlands' memory.", "💾 Enregistrer l'effet affiché": "💾 Save the displayed effect", "💾 Enregistrer l'effet en cours de lecture": "💾 Save the effect being played", "💾 Enregistrer l'effet que je règle": "💾 Save the effect I'm adjusting", "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.": "Nothing yet. Tap 💾 at the top, next to the effect's name.", "Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.": "Add the current effect or those in My effects. To keep one, tap 💾 at the top.", "garde d'abord des effets avec 💾, en haut. Les effets musicaux ne comptent pas": "first keep some effects with 💾, at the top. Music effects do not count"}, "it": {"Bandes de couleurs": "Fasce di colori", "Spirale": "Spirale", "Phare tournant": "Faro rotante", "Anneaux du centre": "Anelli dal centro", "Vague qui remplit": "Onda che riempie", "Grosse vague": "Grande onda", "Dégradé qui défile": "Sfumatura scorrevole", "Respiration": "Respiro", "Rideau de scène": "Sipario", "Guirlandes empilées": "Luci impilate", "Plasma": "Plasma", "Scintillements": "Scintillii", "Cascade scintillante": "Cascata scintillante", "Neige": "Neve", "Congère de neige": "Cumulo di neve", "Illumination du sapin": "Illuminazione dell'albero", "Bougies": "Candele", "Feu": "Fuoco", "Feux d'artifice": "Fuochi d'artificio", "Compte à rebours": "Conto alla rovescia", "Poussière de fée": "Polvere di fata", "Lucioles": "Lucciole", "Tornade enchantée": "Tornado incantato", "Double hélice": "Doppia elica", "Comètes magiques": "Comete magiche", "Papillon": "Farfalla", "Vitrail": "Vetrata", "Lampe à lave": "Lampada di lava", "Onde de choc": "Onda d'urto", "Aurore boréale": "Aurora boreale", "Galaxie": "Galassia", "Kaléidoscope": "Caleidoscopio", "Éclairs": "Fulmini", "Pluie de météores": "Pioggia di meteore", "Bulle voyageuse": "Bolla viaggiatrice", "Bulles qui éclatent": "Bolle che scoppiano", "Cœurs qui montent": "Cuori che salgono", "Cœur battant": "Cuore pulsante", "Citrouilles": "Zucche", "Chauves-souris": "Pipistrelli", "Fantômes": "Fantasmi", "Feuilles d'automne": "Foglie d'autunno", "Confettis": "Coriandoli", "Ballons": "Palloncini", "Gâteau d'anniversaire": "Torta di compleanno", "Fusées de fête": "Razzi di festa", "Boule disco": "Palla da discoteca", "Égaliseur": "Equalizzatore", "Ola du stade": "Ola da stadio", "Océan": "Oceano", "Fleurs qui éclosent": "Fiori che sbocciano", "Sucre d'orge": "Bastoncino di zucchero", "Cadeaux": "Regali", "Lames tournantes": "Lame rotanti", "Gyroscope fou": "Giroscopio impazzito", "Damier 3D": "Scacchiera 3D", "Culbuto": "Re-bello", "Balles rebondissantes": "Palline che rimbalzano", "Tremblement de terre": "Terremoto", "Machine à laver": "Lavatrice", "Big bang": "Big bang", "Trou noir": "Buco nero", "Glitch": "Glitch", "Ascenseurs fous": "Ascensori impazziti", "Gelée tremblotante": "Gelatina tremolante", "Laser éventail": "Laser a ventaglio", "Laser balayage": "Laser a scansione", "Lasers croisés": "Laser incrociati", "Laser show": "Spettacolo laser", "Pluie de lasers": "Pioggia di laser", "Projecteurs": "Fari", "Basses": "Bassi", "Bandes en sens inverse": "Fasce in senso opposto", "Spirales contraires": "Spirali opposte", "Petits serpents": "Serpentelli", "Pluie numérique": "Pioggia digitale", "Ping-pong de lumière": "Ping-pong di luce", "Boule à facettes": "Palla a specchi", "Stroboscope": "Stroboscopio", "Tunnel de lumière": "Tunnel di luce", "Spectre musical": "Spettro musicale", "Pulsations": "Pulsazioni", "Flash au rythme": "Flash a tempo", "Niveau de volume": "Livello del volume", "Formes": "Forme", "Noël": "Natale", "Magie": "Magia", "Fêtes & saisons": "Feste e stagioni", "Déjantés 3D": "Folli 3D", "Boîte de nuit": "Discoteca", "Musique": "Musica", "Bas vers haut": "Dal basso verso l'alto", "Haut vers bas": "Dall'alto verso il basso", "Gauche vers droite": "Da sinistra a destra", "Droite vers gauche": "Da destra a sinistra", "Arrière vers avant": "Da dietro in avanti", "Avant vers arrière": "Da davanti all'indietro", "Diagonale": "Diagonale", "Du centre vers l'extérieur": "Dal centro verso l'esterno", "Autour du sapin": "Intorno all'albero", "Fondu": "Dissolvenza", "Balayage vers le haut": "Scansione verso l'alto", "Balayage vers le bas": "Scansione verso il basso", "Balayage gauche-droite": "Scansione sinistra-destra", "Balayage arrière-avant": "Scansione dietro-davanti", "Spirale magique": "Spirale magica", "Depuis le centre": "Dal centro", "Étincelles magiques": "Scintille magiche", "Passage par le noir": "Passaggio per il nero", "Éclair blanc": "Lampo bianco", "Pixels aléatoires": "Pixel casuali", "Aucune": "Nessuna", "En bas": "In basso", "Au centre": "Al centro", "En haut": "In alto", "À gauche": "A sinistra", "À droite": "A destra", "En bas et en haut": "In basso e in alto", "Les deux coins du bas": "I due angoli in basso", "Ajouter la lumière": "Somma la luce", "Poser par-dessus": "Sovrapponi", "Luminosité au rythme": "Luminosità a tempo", "Vitesse selon le volume": "Velocità secondo il volume", "Luminosité et vitesse": "Luminosità e velocità", "Anneaux à chaque temps fort": "Anelli a ogni battuta forte", "Calme la torsion": "Calma la torsione", "Densité des boules": "Densità delle sfere", "Douceur du bord": "Morbidezza del bordo", "Durée de chaque éclair": "Durata di ogni fulmine", "Envergure": "Apertura", "Faisceaux par source": "Fasci per sorgente", "Fondu entre les bandes": "Dissolvenza tra le fasce", "Force des secousses": "Forza delle scosse", "Hauteur de la lumière": "Altezza della luce", "Hauteur des colonnes": "Altezza delle colonne", "Hauteur des flammes": "Altezza delle fiamme", "Hauteur du rideau": "Altezza del sipario", "Hauteur maximale": "Altezza massima", "Largeur de la ola": "Larghezza dell'ola", "Largeur de la vague": "Larghezza dell'onda", "Largeur des anneaux (100 = collés)": "Larghezza degli anelli (100 = affiancati)", "Largeur des bandes (100 = collées)": "Larghezza delle fasce (100 = affiancate)", "Largeur des bras": "Larghezza dei bracci", "Largeur des couleurs": "Larghezza dei colori", "Largeur des faisceaux": "Larghezza dei fasci", "Largeur des faisceaux (100 = collés)": "Larghezza dei fasci (100 = affiancati)", "Largeur des flammes": "Larghezza delle fiamme", "Largeur des pixels": "Larghezza dei pixel", "Largeurs qui changent au hasard": "Larghezze che cambiano a caso", "Longueur de la cascade": "Lunghezza della cascata", "Longueur de la traîne": "Lunghezza della scia", "Longueur de la traînée": "Lunghezza della scia", "Longueur des serpents": "Lunghezza dei serpenti", "Longueur des traits": "Lunghezza dei tratti", "Longueur des traînées": "Lunghezza delle scie", "Nombre d'anneaux": "Numero di anelli", "Nombre d'explosions": "Numero di esplosioni", "Nombre d'étages": "Numero di piani", "Nombre de balles": "Numero di palline", "Nombre de ballons": "Numero di palloncini", "Nombre de bandes": "Numero di bande", "Nombre de bougies": "Numero di candele", "Nombre de branches": "Numero di rami", "Nombre de bras": "Numero di bracci", "Nombre de bulles": "Numero di bolle", "Nombre de cadeaux": "Numero di regali", "Nombre de cercles": "Numero di cerchi", "Nombre de chauves-souris": "Numero di pipistrelli", "Nombre de citrouilles": "Numero di zucche", "Nombre de colonnes": "Numero di colonne", "Nombre de comètes": "Numero di comete", "Nombre de couleurs en rond": "Numero di colori in cerchio", "Nombre de couloirs": "Numero di corsie", "Nombre de cœurs": "Numero di cuori", "Nombre de disques": "Numero di dischi", "Nombre de faisceaux": "Numero di fasci", "Nombre de fantômes": "Numero di fantasmi", "Nombre de feuilles": "Numero di foglie", "Nombre de fleurs": "Numero di fiori", "Nombre de flocons": "Numero di fiocchi", "Nombre de fusées": "Numero di razzi", "Nombre de fées": "Numero di fate", "Nombre de lames": "Numero di lame", "Nombre de lucioles": "Numero di lucciole", "Nombre de morceaux": "Numero di pezzi", "Nombre de météores": "Numero di meteore", "Nombre de projecteurs": "Numero di fari", "Nombre de quartiers": "Numero di spicchi", "Nombre de serpents": "Numero di serpenti", "Nombre de torsades": "Numero di torsioni", "Nombre de tours": "Numero di giri", "Nombre de tranches": "Numero di fette", "Part de facettes allumées": "Quota di sfaccettature accese", "Profondeur (100 = jusqu'au noir)": "Profondità (100 = fino al nero)", "Quantité d'éclats": "Quantità di scintille", "Quantité d'étoiles": "Quantità di stelle", "Quantité de confettis": "Quantità di coriandoli", "Quantité de traits": "Quantità di tratti", "Rythme des éclairs": "Ritmo dei fulmini", "Scintillement des boules": "Scintillio delle sfere", "Taille de la bulle": "Dimensione della bolla", "Taille de la galaxie": "Dimensione della galassia", "Taille des ailes": "Dimensione delle ali", "Taille des balles": "Dimensione delle palline", "Taille des ballons": "Dimensione dei palloncini", "Taille des boules": "Dimensione delle sfere", "Taille des bulles": "Dimensione delle bolle", "Taille des cadeaux": "Dimensione dei regali", "Taille des cases": "Dimensione delle caselle", "Taille des chiffres": "Dimensione delle cifre", "Taille des citrouilles": "Dimensione delle zucche", "Taille des confettis": "Dimensione dei coriandoli", "Taille des couches": "Dimensione degli strati", "Taille des cœurs": "Dimensione dei cuori", "Taille des explosions": "Dimensione delle esplosioni", "Taille des facettes": "Dimensione delle sfaccettature", "Taille des fantômes": "Dimensione dei fantasmi", "Taille des feuilles": "Dimensione delle foglie", "Taille des flammes": "Dimensione delle fiamme", "Taille des flocons": "Dimensione dei fiocchi", "Taille des gerbes": "Dimensione dei fuochi", "Taille des lucioles": "Dimensione delle lucciole", "Taille des motifs": "Dimensione dei motivi", "Taille des météores": "Dimensione delle meteore", "Taille des points": "Dimensione dei punti", "Taille des ronds": "Dimensione dei cerchietti", "Taille des taches": "Dimensione delle macchie", "Taille des vagues": "Dimensione delle onde", "Taille des zones qui flashent": "Dimensione delle zone che lampeggiano", "Taille des étoiles": "Dimensione delle stelle", "Taille du cœur": "Dimensione del cuore", "Taille du gâteau": "Dimensione della torta", "Torsion": "Torsione", "Écart des spirales": "Distanza delle spirali", "Écart entre les bandes": "Distanza tra le fasce", "Écart entre les tours": "Distanza tra i giri", "Épaisseur de l'onde": "Spessore dell'onda", "Épaisseur de l'éclair": "Spessore del fulmine", "Épaisseur des anneaux": "Spessore degli anelli", "Épaisseur des brins": "Spessore dei fili", "Épaisseur des cercles": "Spessore dei cerchi", "Épaisseur des disques": "Spessore dei dischi", "Épaisseur des joints noirs": "Spessore delle fughe nere", "Épaisseur des lames": "Spessore delle lame", "Épaisseur des ondes": "Spessore delle onde", "Allumer sur le sapin": "Accendi sull'albero", "● Allumé sur le sapin (toucher pour arrêter)": "● Acceso sull'albero (tocca per fermare)", "Calques (effets superposés)": "Livelli (effetti sovrapposti)", "Mélange": "Mescolanza", "Retirer": "Rimuovi", "Effet": "Effetto", "Couleurs": "Colori", "Autre": "Altro", "Supprimer": "Elimina", "Supprimer cette couleur": "Elimina questo colore", "Couleur sur mesure": "Colore personalizzato", "Plus ou moins de blanc": "Più o meno bianco", "Tout en arc-en-ciel": "Tutto arcobaleno", "Réglages": "Impostazioni", "🎲 Aléatoire pour cet effet": "🎲 Casuale per questo effetto", "Point de départ": "Punto di partenza", "Orientation": "Orientamento", "Fond (derrière l'effet)": "Sfondo (dietro l'effetto)", "Couleur des scintillements": "Colore delle scintille", "Garder cet effet": "Tieni questo effetto", "⭐ Enregistrer": "⭐ Salva", "Effets où le hasard pioche": "Effetti tra cui sceglie il caso", "Tous": "Tutti", "Aucun": "Nessuno", "Choisir effet par effet": "Scegli effetto per effetto", "Style": "Stile", "Calques par effet": "Livelli per effetto", "🎲 Un effet au hasard": "🎲 Un effetto a caso", "Créer un spectacle au hasard": "Crea uno spettacolo a caso", "Nombre d'effets": "Numero di effetti", "Durées automatiques": "Durate automatiche", "Secondes par effet": "Secondi per effetto", "Créer et lancer": "Crea e avvia", "Remplace la liste de lecture actuelle. Avec des thèmes, la durée de chaque effet varie autour de la valeur choisie.": "Sostituisce la playlist attuale. Con i temi, la durata di ogni effetto varia attorno al valore scelto.", "💾 Enregistrer ce spectacle": "💾 Salva questo spettacolo", "Mode DJ automatique": "Modalità DJ automatica", "Thèmes où le DJ pioche (aucun = tous les effets) :": "Temi tra cui sceglie il DJ (nessuno = tutti gli effetti):", "Le sapin écoute la musique": "L'albero ascolta la musica", "🎤 Écouter la musique": "🎤 Ascolta la musica", "■ Arrêter l’écoute": "■ Interrompi l'ascolto", "Le téléphone écoute avec son micro : pose-le près de l'enceinte. Garde cette page ouverte et l'écran allumé. Les effets de la famille « Musique » suivent le rythme ; sans micro ils jouent un rythme d'exemple.": "Il telefono ascolta con il microfono: mettilo vicino alla cassa. Tieni aperta questa pagina e lo schermo acceso. Gli effetti della famiglia «Musica» seguono il ritmo; senza microfono suonano un ritmo di esempio.", "Sensibilité": "Sensibilità", "Tous les effets": "Tutti gli effetti", "« Tous les effets » : la lumière et/ou la vitesse de n'importe quel effet suit la musique.": "«Tutti gli effetti»: la luce e/o la velocità di qualsiasi effetto segue la musica.", "Mes effets enregistrés": "I miei effetti salvati", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux sélections sont disponibles dans Hasard et dans le mode DJ.": "⭐ Preferiti: effetti generali · 🎵 Preferiti musica: effetti riservati alle atmosfere musicali. Entrambe le selezioni sono disponibili in Caso e nella modalità DJ.", "⏮ Précédent": "⏮ Precedente", "▶ Lancer": "▶ Avvia", "Suivant ⏭": "Successivo ⏭", "En boucle": "In ripetizione", "Stop": "Stop", "💾 Enregistrer l'effet en cours": "💾 Salva l'effetto in corso", "Durée (secondes)": "Durata (secondi)", "Ajouter l'effet en cours": "Aggiungi l'effetto in corso", "Même durée pour tous": "Stessa durata per tutti", "Appliquer": "Applica", "🔀 Mélanger la liste": "🔀 Mescola la lista", "🎲 Transitions au hasard": "🎲 Transizioni casuali", "💾 Enregistrer la liste": "💾 Salva la lista", "Mes listes enregistrées": "Le mie liste salvate", "Les effets de la liste": "Gli effetti della lista", "Chercher mes guirlandes": "Cerca le mie luci", "Ajouter": "Aggiungi", "Luminosité": "Luminosità", "Inverser haut et bas": "Inverti alto e basso", "Inverser avant et arrière": "Inverti davanti e dietro", "Diagnostic": "Diagnostica", "Effets": "Effetti", "Hasard": "Caso", "Mes effets": "I miei effetti", "Liste": "Lista", "Guirlandes": "Luci", "Nom de la liste": "Nome della lista", "ou adresse IP": "o indirizzo IP", "+ Calque": "+ Livello", "+ Liste": "+ Lista", "Accélérations sur les basses": "Accelerazioni sui bassi", "Ambiance : calme ← → dynamique": "Atmosfera: calma ← → dinamica", "Aucun effet dans cette sélection.": "Nessun effetto in questa selezione.", "Aucune liste enregistrée.": "Nessuna lista salvata.", "Changements de couleurs sur les drops": "Cambi di colore sui drop", "Choisis au moins un effet.": "Scegli almeno un effetto.", "Favoris musique": "Preferiti musica", "Mes favoris": "I miei preferiti", "Flashs généraux sur les basses": "Flash generali sui bassi", "Luminosité du fond (0 = éteint)": "Luminosità dello sfondo (0 = spento)", "Luminosité sur les temps forts": "Luminosità sulle battute forti", "Marche arrière sur les gros drops": "Marcia indietro sui grandi drop", "Mouvement au tempo (à-coups sur chaque temps)": "Movimento a tempo (scatti a ogni battuta)", "Probabilité de scintillement": "Probabilità di scintillio", "Ralentis sur les gros drops": "Rallentamenti sui grandi drop", "Rien pour le moment. Dans Effets, touche « Enregistrer ».": "Ancora niente. In Effetti, tocca «Salva».", "Scintillements ajoutés": "Scintille aggiunte", "Scintillements dans … des effets": "Scintille nel … degli effetti", "Transition quand la liste reboucle": "Transizione quando la lista ricomincia", "Transitions : douces ← → vives": "Transizioni: morbide ← → vivaci", "Vitesse des effets": "Velocità degli effetti", "DJ arrêté.": "DJ fermato.", "en attente de musique (ambiance douce)": "in attesa di musica (atmosfera soft)", "■ Arrêter le mode DJ": "■ Ferma la modalità DJ", "🤖 Lancer le mode DJ": "🤖 Avvia la modalità DJ", "★ Favori": "★ Preferito", "☆ Favori": "☆ Preferito", "★ Favoris": "★ Preferiti", "🎵 Ajouter aux favoris musique": "🎵 Aggiungi ai preferiti musica", "🎵 Retirer des favoris musique": "🎵 Rimuovi dai preferiti musica", "⭐ Mes favoris": "⭐ I miei preferiti", "🎵 Favoris musique": "🎵 Preferiti musica", "✓ Enregistré dans Mes effets": "✓ Salvato in I miei effetti", "Programme arrêté sur le téléphone.": "Il programma si è fermato sul telefono.", "Le moteur est arrêté. Ferme et rouvre l'appli.": "Il motore è fermo. Chiudi e riapri l'app.", "intense": "intensa", "calme": "calma", "Calme": "Calmo", "Dynamique": "Dinamico", "Spectacle au hasard": "Spettacolo a caso", "Ma liste": "La mia lista", "Ma spirale": "La mia spirale", "Aide": "Aiuto", "Langue": "Lingua", "Fermer": "Chiudi", "Que fait cet effet ?": "Cosa fa questo effetto?", "Appuie sur Chercher mes guirlandes.": "Tocca Cerca le mie luci.", "Aucune guirlande connectée.": "Nessuna luce collegata.", "Recherche en cours (jusqu'à 20 secondes)...": "Ricerca in corso (fino a 20 secondi)...", "Aucune guirlande trouvée. Vérifie le Wi-Fi.": "Nessuna luce trovata. Controlla il Wi-Fi.", "Connecte d'abord une guirlande.": "Collega prima una luce.", "Arc-en-ciel": "Arcobaleno", "Vitesse": "Velocità", "Fréquence des changements d'effet": "Frequenza dei cambi di effetto", "maximum": "massimo", "En cours": "In corso", "Astuce : pour que l'écran reste allumé pendant la musique, active « Rester allumé » dans les options pour les développeurs d'Android (l'écran reste allumé tant que le téléphone charge), ou utilise une appli du Play Store qui garde l'écran allumé. Détails dans l'aide ❓.": "Consiglio: per tenere lo schermo acceso durante la musica, attiva «Resta attivo» nelle opzioni sviluppatore di Android (lo schermo resta acceso mentre il telefono è in carica) oppure usa un'app del Play Store che tiene lo schermo acceso. Dettagli nella guida ❓.", "Plages horaires": "Fasce orarie", "Activer les plages horaires": "Attiva le fasce orarie", "Luminosité de nuit": "Luminosità notturna", "Jour": "Giorno", "Nuit": "Notte", "Éteint": "Spento", "+ Ajouter une plage": "+ Aggiungi una fascia", "à": "alle", "Jour : luminosité normale. Nuit : luminosité réduite. Éteint : le sapin reste noir. En dehors des plages, c'est le mode jour. Les plages allument et éteignent le sapin toutes seules.": "Giorno: luminosità normale. Notte: luminosità ridotta. Spento: l'albero resta buio. Fuori da ogni fascia vale la modalità giorno. Le fasce accendono e spengono l'albero da sole.", "Le micro s'active tout seul avec le mode DJ et s'arrête avec lui.": "Il microfono si attiva da solo con la modalità DJ e si ferma con essa.", "Sur les basses : flashs généraux et accélérations. Sur les gros drops : ralentis, marche arrière, changements de couleurs et d'effet. Le scintillement ne dépend pas des basses : à 0 % il n'y en a jamais, sinon des salves de points flashy apparaissent au hasard. Sans micro, le DJ reste en ambiance douce.": "Sui bassi: flash generali e accelerazioni. Sui grandi drop: rallentamenti, marcia indietro, cambi di colore e di effetto. Lo scintillio non dipende dai bassi: a 0 % non ce n'è mai, altrimenti compaiono a caso raffiche di punti vistosi. Senza microfono il DJ resta in atmosfera soft.", "Neige qui s'accumule": "Neve che si accumula", "Sablier liquide": "Clessidra liquida", "Sablier de sable": "Clessidra di sabbia", "Tetris": "Tetris", "Nombre de filets": "Numero di filetti", "Épaisseur du filet": "Spessore del filetto", "Taille du sablier": "Dimensione della clessidra", "Épaisseur de la neige": "Spessore della neve", "Nombre de gouttes": "Numero di gocce", "Largeur des ondulations": "Larghezza delle increspature", "Taille des ondulations": "Dimensione delle increspature", "Vague douce": "Onda morbida", "Vers le centre": "Verso il centro", "Persiennes": "Persiane", "Rideau qui s'ouvre": "Sipario che si apre", "Cascade de colonnes": "Cascata di colonne", "Flash coloré": "Flash colorato", "Bandes alternées": "Fasce alternate", "Anneau lumineux": "Anello luminoso", "Durée moyenne d'un effet": "Durata media di un effetto", "Jour : luminosité normale. Nuit : luminosité réduite. En dehors des plages, le sapin est éteint. Les plages allument et éteignent le sapin toutes seules.": "Giorno: luminosità normale. Notte: luminosità ridotta. Fuori dalle fasce l'albero è spento. Le fasce accendono e spengono l'albero da sole.", "Thèmes où le DJ pioche (aucun = tous les effets)": "Temi tra cui sceglie il DJ (nessuno = tutti gli effetti)", "Mode DJ : garde l'écran du téléphone allumé et l'appli ouverte, sinon la musique n'est plus écoutée et les guirlandes se figent. Lis l'aide (bouton ❓ Aide sur le sapin) ou le README pour les astuces.": "Modalità DJ: tieni lo schermo del telefono acceso e l'app aperta, altrimenti la musica non viene più ascoltata e le luci si bloccano. Leggi la guida (pulsante ❓ Aiuto sull'albero) o il README per i consigli.", "OK, lancer le mode DJ": "OK, avvia la modalità DJ", "Lire l'aide": "Leggi la guida", "Télécommande": "Telecomando", "Autoriser la commande depuis un autre appareil du même Wi-Fi": "Consenti il controllo da un altro dispositivo sullo stesso Wi-Fi", "Code à 4 chiffres": "Codice a 4 cifre", "Enregistrer le code": "Salva il codice", "Adresse à ouvrir :": "Indirizzo da aprire:", "Sur l'autre appareil (iPhone, tablette, ordinateur), ouvre l'adresse dans le navigateur et tape le code. Ce téléphone doit rester allumé avec l'appli ouverte. N'active la télécommande que sur un Wi-Fi de confiance.": "Sull'altro dispositivo (iPhone, tablet, computer) apri l'indirizzo nel browser e digita il codice. Questo telefono deve restare acceso con l'app aperta. Attiva il telecomando solo su un Wi-Fi fidato.", "Version": "Versione", "Rechercher une mise à jour": "Cerca aggiornamenti", "Vérification en cours…": "Controllo in corso…", "Tu as la dernière version.": "Hai l'ultima versione.", "Impossible de vérifier (pas de connexion ?).": "Impossibile controllare (nessuna connessione?).", "Nouvelle version disponible :": "Nuova versione disponibile:", "Ouvrir la page de téléchargement": "Apri la pagina di download", "secondes": "secondi", "Réduire": "Riduci", "Aperçu": "Anteprima", "Douceur des scintillements": "Morbidezza degli scintillii", "Au hasard": "Casuale", "Balayage": "Scansione", "Vague": "Onda", "Mélangées": "Mescolati", "L'une après l'autre": "Una dopo l'altra", "Liste de lecture": "Playlist", "Mode DJ": "Modalità DJ", "Sans changement": "Nessuna modifica", "Cette plage empiète sur une autre plage.": "Questa fascia si sovrappone a un'altra.", "Le début et la fin sont identiques.": "Inizio e fine sono uguali.", "Durée totale :": "Durata totale:", "Code actuel :": "Codice attuale:", "Code enregistré": "Codice salvato", "Effets et listes": "Effetti e liste", "Exporte tes effets et tes listes dans un fichier pour les sauvegarder ou les partager, et importe-les sur un autre téléphone.": "Esporta i tuoi effetti e le tue liste in un file per salvarli o condividerli, e importali su un altro telefono.", "Exporter mes favoris": "Esporta i miei preferiti", "Exporter la liste en cours": "Esporta la lista corrente", "Exporter mes listes enregistrées": "Esporta le mie liste salvate", "Importer un fichier": "Importa un file", "Import terminé.": "Importazione completata.", "Fichier non reconnu.": "File non riconosciuto.", "Conçue par Claude, une IA, à la demande d'un humain têtu qui voulait un sapin qui clignote mieux que celui des voisins.": "Creata da Claude, un'IA, su richiesta di un umano testardo che voleva un albero che lampeggiasse meglio di quello dei vicini.", "Luminosité de l'effet": "Luminosità dell'effetto", "Écoulement": "Flusso", "Filet": "Filo", "Gouttes": "Gocce", "Épaisseur du filet ou des gouttes": "Spessore del filo o dimensione delle gocce", "Couleur fixe": "Colore fisso", "Fondu entre les couleurs": "Sfumatura tra i colori", "Respiration (0 = parfaitement fixe)": "Respiro (0 = perfettamente fisso)", "Allumer automatiquement au démarrage": "Accendi automaticamente all'avvio", "Au lancement de l'appli, le sapin se rallume tout seul avec ce qui jouait avant (liste ou mode DJ). Si les horaires sont activés, ce sont eux qui décident.": "All'avvio dell'app l'albero si riaccende da solo con ciò che girava prima (lista o modalità DJ). Se gli orari sono attivi, decidono loro.", "Sauvegarde complète": "Backup completo", "Un seul fichier avec tes effets, favoris, listes, horaires, réglages du DJ et guirlandes, pour changer de téléphone ou tout retrouver après une réinstallation. Le code de la télécommande n'y est pas.": "Un solo file con effetti, preferiti, liste, orari, impostazioni DJ e luci, per cambiare telefono o ritrovare tutto dopo una reinstallazione. Il codice del telecomando non è incluso.", "Sauvegarder tout": "Salva tutto", "Restaurer une sauvegarde": "Ripristina un backup", "Ça remplace tout : touche encore pour confirmer": "Sostituisce tutto: tocca ancora per confermare", "Sauvegarde restaurée.": "Backup ripristinato.", "Fichier de sauvegarde non reconnu.": "File di backup non riconosciuto.", "Générateur de GIF": "Generatore di GIF", "Crée un GIF animé à envoyer dans l'appli Twinkly.": "Crea una GIF animata da inviare all'app Twinkly.", "Ouvrir le générateur de GIF": "Apri il generatore di GIF", "Lun": "Lun", "Mar": "Mar", "Mer": "Mer", "Jeu": "Gio", "Ven": "Ven", "Sam": "Sab", "Dim": "Dom", "Dupliquer": "Duplica", "Du centre vers les côtés": "Dal centro verso i lati", "Des côtés vers le centre": "Dai lati verso il centro", "De haut en bas": "Dall'alto in basso", "De bas en haut": "Dal basso in alto", "De gauche à droite": "Da sinistra a destra", "De droite à gauche": "Da destra a sinistra", "Ambiance rapide": "Atmosfera rapida", "Touche une ambiance : le sapin s'allume et la lumière tourne en boucle pendant des heures.": "Tocca un'atmosfera: l'albero si accende e la luce gira in ciclo per ore.", "Passer": "Salta", "Nouvel An": "Capodanno", "Halloween": "Halloween", "Fête": "Festa", "Aléatoire": "Casuale", "Le mode DJ écoute la musique avec le micro du téléphone. Règle la sensibilité :": "La modalità DJ ascolta la musica con il microfono del telefono. Regola la sensibilità:", "Bienvenue dans Sapin Studio": "Benvenuto in Sapin Studio", "Je cherche tes guirlandes sur le réseau. Ce téléphone doit être connecté au même Wi-Fi que les guirlandes.": "Sto cercando le tue luci in rete. Questo telefono deve essere connesso allo stesso Wi-Fi delle luci.", "Attention : les effets de lumière (éclairs, stroboscope, clignotements rapides) peuvent gêner les personnes sensibles aux lumières clignotantes ou sujettes à l'épilepsie photosensible.": "Attenzione: gli effetti di luce (lampi, stroboscopio, lampeggi rapidi) possono dare fastidio a chi è sensibile alle luci intermittenti o soffre di epilessia fotosensibile.", "J'ai compris, on commence": "Ho capito, iniziamo", "Les effets de la famille Musique réagissent au son : ils utilisent le micro du téléphone. Autorise le micro quand il le demande, et laisse l'écran du téléphone allumé pendant que ça joue : si l'écran s'éteint, le micro s'arrête et ces effets ne bougent plus.": "Gli effetti della famiglia Musica reagiscono al suono: usano il microfono del telefono. Consenti il microfono quando lo chiede e lascia lo schermo acceso mentre suona: se lo schermo si spegne, il microfono si ferma e questi effetti smettono di muoversi.", "Journal de l'appli": "Registro dell'app", "Les arrêts inattendus de l'appli et les pertes de connexion avec les guirlandes, pour comprendre ce qui s'est passé.": "Gli arresti imprevisti dell'app e le perdite di connessione con le luci, per capire cosa è successo.", "Exporter": "Esporta", "Vider": "Svuota", "Touche encore pour vider": "Tocca ancora per svuotare", "Aucun événement pour l'instant.": "Nessun evento per ora.", "Rechercher automatiquement les mises à jour": "Cerca aggiornamenti automaticamente", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. C'est la seule connexion à internet de l'appli.": "All'avvio, al massimo una volta al giorno, l'app legge su GitHub il numero dell'ultima versione. Non viene inviato nulla di te. È l'unica connessione a internet dell'app.", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Guirlandes.": "All'avvio, al massimo una volta al giorno, l'app legge su GitHub il numero dell'ultima versione. Non viene inviato nulla di te. Puoi deselezionarlo qui o più tardi nella scheda Luci.", "Télécharger": "Scarica", "Eau qui remplit": "Acqua che riempie", "Les plages horaires restent prioritaires : l'ambiance joue pendant une plage et s'arrête à la fin.": "Gli orari hanno la priorità: l'atmosfera suona durante una fascia e si ferma alla fine.", "Images par seconde envoyées": "Fotogrammi al secondo inviati", "Connexion": "Connessione", "Automatismes": "Automazioni", "Sauvegardes": "Backup", "Outils et version": "Strumenti e versione", "Scintillements dans": "Scintillii in", "des effets": "degli effetti", "Luminosité globale": "Luminosità globale", "La luminosité de nuit ne sert qu'avec les plages horaires (mode Nuit).": "La luminosità notturna vale solo con le fasce orarie (modalità Notte).", "Tester la fluidité (10 s)": "Testa la fluidità (10 s)", "Largeur des comètes": "Larghezza delle comete", "Largeur de l'ondulation": "Larghezza dell'ondulazione", "Taille de l'explosion": "Dimensione dell'esplosione", "Spéciaux": "Speciali", "auto": "auto", "Mesure approximative.": "Misura approssimativa.", "Allume d'abord le sapin, puis relance le test.": "Accendi prima l'albero, poi ripeti il test.", "Mesure en cours :": "Misurazione in corso:", "Le téléphone et le réseau montrent tous les deux des à-coups.": "Sia il telefono sia la rete mostrano scatti.", "Le problème vient plutôt du téléphone : il envoie les images de façon irrégulière.": "Il problema sembra venire dal telefono: invia i fotogrammi in modo irregolare.", "Le problème vient plutôt du réseau : les guirlandes répondent mal ou lentement.": "Il problema sembra venire dalla rete: le ghirlande rispondono male o lentamente.", "Tout va bien : l'envoi est régulier.": "Tutto bene: l'invio è regolare.", "Plus longue pause :": "Pausa più lunga:", "cadence :": "frequenza:", "images par seconde (objectif": "fotogrammi al secondo (obiettivo", "réponse des guirlandes :": "risposta delle ghirlande:", "aucune": "nessuna", "erreurs réseau :": "errori di rete:", "15 par défaut, ce que les guirlandes annoncent en général. Plus haut, tu n'y gagnes souvent rien et le téléphone travaille plus ; plus bas, les mouvements rapides deviennent moins fluides. Si le sapin saccade, essaie plusieurs valeurs.": "15 di default, ciò che le ghirlande di solito annunciano. Più alto spesso non serve e il telefono lavora di più; più basso, i movimenti veloci sono meno fluidi. Se l'albero scatta, prova più valori.", "Compte à rebours automatique le 31 décembre": "Conto alla rovescia automatico il 31 dicembre", "Le 31 décembre à 23 h 59 min 50 s, le sapin affiche 10, 9, 8… et finit sur le feu d'artifice à minuit pile, même s'il était éteint. Ensuite il reprend comme avant. L'appli doit rester ouverte.": "Il 31 dicembre alle 23:59:50 l'albero mostra 10, 9, 8… e finisce con i fuochi d'artificio a mezzanotte in punto, anche se era spento. Poi torna a ciò che faceva. L'app deve restare aperta.", "Effet précédent": "Effetto precedente", "Effet suivant": "Effetto successivo", "Éteindre dans": "Spegni tra", "Lancer": "Avvia", "Annuler": "Annulla", "Extinction dans": "Spegnimento tra", "Télécommande avec cette application": "Usa questa app come telecomando", "À cocher sur le téléphone qui sert de télécommande, pas sur celui qui pilote le sapin. L'appli ne lance plus le moteur : elle ouvre la télécommande de l'autre téléphone (adresse et code visibles dans le bloc Télécommande de celui-ci), et les boutons de la notification pilotent ce même téléphone.": "Spunta sul telefono che fa da telecomando, non su quello che comanda l'albero. L'app non avvia più il motore: apre il telecomando dell'altro telefono (indirizzo e codice sono nel suo blocco Telecomando), e i pulsanti della notifica comandano lo stesso telefono.", "Adresse, ex. http://192.168.1.20:8170": "Indirizzo, es. http://192.168.1.20:8170", "Utiliser": "Usa", "Disponible seulement dans l'appli Android.": "Disponibile solo nell'app Android.", "Écris l'adresse et le code à 4 chiffres.": "Scrivi l'indirizzo e il codice a 4 cifre.", "Du centre vers le haut et le bas": "Dal centro verso l'alto e il basso", "Du haut et du bas vers le centre": "Dall'alto e dal basso verso il centro", "Bords adoucis": "Bordi morbidi", "Le mouvement glisse d'une LED à l'autre au lieu de sauter.": "Il movimento scivola da un LED all'altro invece di saltare.", "images irrégulières :": "fotogrammi irregolari:", "Magie 3D": "Magia 3D", "Dragon de lumière": "Drago di luce", "Planètes": "Pianeti", "Portail magique": "Portale magico", "Phénix": "Fenice", "Baguette magique": "Bacchetta magica", "Étoile du sommet": "Stella in cima", "Givre magique": "Brina magica", "Ballet de fées": "Balletto di fate", "Ruban enchanté": "Nastro incantato", "Toile de lumière": "Tela di luce", "Tour de lumière": "Torre di luce", "Manège enchanté": "Giostra incantata", "Nombre de dragons": "Numero di draghi", "Longueur du dragon": "Lunghezza del drago", "Nombre de planètes": "Numero di pianeti", "Taille des planètes": "Dimensione dei pianeti", "Épaisseur de l'anneau": "Spessore dell'anello", "Taille du point lumineux": "Dimensione del punto luminoso", "Nombre de cristaux": "Numero di cristalli", "Nombre de brins": "Numero di fili", "Nombre de chevaux": "Numero di cavalli", "Taille des chevaux": "Dimensione dei cavalli", "Intensité des couleurs": "Intensità dei colori", "Retire le blanc caché dans les couleurs pâles, sur le sapin seulement. Le vrai blanc reste blanc.": "Toglie il bianco nascosto nei colori pallidi, solo sull'albero. Il bianco puro resta bianco.", "Train de Noël": "Treno di Natale", "Essaim d'étoiles": "Sciame di stelle", "Longueur du train": "Lunghezza del treno", "Cadence automatique, réglée sur tes guirlandes :": "Cadenza automatica, regolata sulle tue ghirlande:", "images par seconde": "fotogrammi al secondo", "envoi en un seul bloc :": "invio in un unico blocco:", "oui": "sì", "non": "no", "Mode d'envoi (pour comparer)": "Modalità di invio (per confrontare)", "A · Petites pauses": "A · Brevi pause", "B · Une guirlande après l'autre": "B · Una ghirlanda dopo l'altra", "C · Tout d'un bloc": "C · Tutto in un blocco", "envoi rapide : actif": "invio rapido: attivo", "envoi rapide : inactif": "invio rapido: non attivo", "morceau le plus en retard :": "parte più in ritardo:", "Spectacle dans le sapin": "Spettacolo salvato nell'albero", "Les guirlandes gardent tes effets en petites boucles et les jouent toutes seules, sans téléphone ni Wi-Fi.": "Le ghirlande conservano i tuoi effetti in brevi cicli e li riproducono da sole, senza telefono né Wi-Fi.", "Enregistrer dans le sapin": "Salva nell'albero", "Lancer le spectacle": "Avvia lo spettacolo", "Revenir au direct": "Torna al diretto", "L'effet en cours": "L'effetto attuale", "Boucle (secondes)": "Ciclo (secondi)", "Joue pendant (secondes)": "Dura (secondi)", "Boucles :": "Cicli:", "Le spectacle est dans le sapin, tu peux fermer l'appli.": "Lo spettacolo è nell'albero, puoi chiudere l'app.", "Le spectacle joue, tu peux fermer l'appli.": "Lo spettacolo è in corso, puoi chiudere l'app.", "Il faut vider la mémoire des guirlandes. Les effets mis par l'appli Twinkly seront effacés aussi.": "Bisogna svuotare la memoria delle ghirlande. Anche gli effetti dell'app Twinkly verranno cancellati.", "Tout effacer et enregistrer": "Cancella tutto e salva", "Arrêter le spectacle": "Ferma lo spettacolo", "Effacer la mémoire": "Cancella la memoria", "Efface aussi les effets Twinkly : appuie encore": "Cancella anche gli effetti Twinkly: tocca ancora", "Le spectacle est arrêté, il reste dans la mémoire.": "Lo spettacolo è fermo, resta nella memoria.", "La mémoire des guirlandes est vide.": "La memoria delle ghirlande è vuota.", "Fermer complètement l'appli": "Chiudi completamente l'app", "Appuie encore pour tout fermer": "Tocca ancora per chiudere tutto", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer.": "Ferma tutto, come «Termina»: motore, notifica e orari. Uno spettacolo salvato nell'albero continua.", "Transition vers le suivant": "Transizione al successivo", "Durée (s)": "Durata (s)", "Même transition partout": "Stessa transizione ovunque", "Une transition prend une des 30 places.": "Una transizione occupa uno dei 30 posti.", "Places :": "Posti:", "Cyclone": "Ciclone", "Nébuleuse": "Nebulosa", "Scanner holographique": "Scanner olografico", "Volcan": "Vulcano", "Éclipse": "Eclissi", "Cheveux d'ange": "Capelli d'angelo", "Sentier d'étoiles": "Sentiero di stelle", "Guirlande torsadée": "Ghirlanda intrecciata", "Coup de minuit": "Rintocchi di mezzanotte", "Bouquet final": "Gran finale", "Cœur de lave": "Cuore di lava", "Pluie rebondissante": "Pioggia che rimbalza", "Largeur du tourbillon": "Larghezza del vortice", "Taille des nuages": "Dimensione delle nuvole", "Épaisseur du plan": "Spessore del piano", "Nombre de coulées": "Numero di colate", "Taille des projections": "Dimensione dei lapilli", "Taille de la lune": "Dimensione della luna", "Nombre de fils": "Numero di fili", "Épaisseur des fils": "Spessore dei fili", "Largeur du sentier": "Larghezza del sentiero", "Largeur de la guirlande": "Larghezza della ghirlanda", "Largeur de l'onde": "Larghezza dell'onda", "Quantité de braises": "Quantità di braci", "Quantité de gouttes": "Quantità di gocce", "Taille des gouttes": "Dimensione delle gocce", "Nombre de boules": "Numero di palline", "Effets du spectacle": "Effetti dello spettacolo", "✏️ Renommer": "✏️ Rinomina", "Valider": "OK", "Plus de choix": "Altre opzioni", "Technique": "Tecnica", "boucle": "ciclo", "joue": "dura", "Créer une liste au hasard": "Crea una lista casuale", "💾 Enregistrer cette liste": "💾 Salva questa lista", "Liste au hasard": "Lista casuale", "Mâchoires": "Mascelle", "Quart de tour": "Quarto di giro", "Moitié-moitié": "Metà e metà", "Flèches géantes": "Frecce giganti", "Étoile tournante": "Stella rotante", "Nombre de dents": "Numero di denti", "Taille des dents": "Dimensione dei denti", "Largeur de l'éclat": "Larghezza del lampo", "Hauteur des pointes": "Altezza delle punte", "Largeur des branches": "Larghezza dei bracci", "Sablier lumineux": "Clessidra luminosa", "Rencontre des spirales": "Incontro di spirali", "Coffre-fort": "Cassaforte", "Cathédrale de lumière": "Cattedrale di luce", "Tressage géant": "Treccia gigante", "Tourbillon montant": "Vortice ascendente", "Couronnes tournantes": "Corone rotanti", "Torsion géante": "Torsione gigante", "Quantité de grains": "Quantità di granelli", "Taille des grains": "Dimensione dei granelli", "Inclinaison": "Inclinazione", "Enroulement": "Avvolgimento", "Vitesse des anneaux": "Velocità degli anelli", "Nombre de piliers": "Numero di pilastri", "Épaisseur des piliers": "Spessore dei pilastri", "Nombre de rubans": "Numero di nastri", "Nombre de vagues": "Numero di onde", "Nombre de couronnes": "Numero di corone", "Force de la torsion": "Forza della torsione", "Effets musicaux": "Effetti musicali", "✓ Effets musicaux": "✓ Effetti musicali", "✓ Tous": "✓ Tutti", "Effets où le DJ pioche": "Effetti tra cui sceglie il DJ", "🎲 Spectacle au hasard": "🎲 Spettacolo casuale", "Pioche dans tes effets enregistrés, sans dépasser la durée maximum ni la mémoire des guirlandes.": "Sceglie tra i tuoi effetti salvati, senza superare la durata massima né la memoria.", "Durée maximum (minutes)": "Durata massima (minuti)", "Créer le spectacle": "Crea lo spettacolo", "Remplace la liste actuelle : appuie encore": "Sostituisce la lista attuale: tocca ancora", "choisi": "scelto", "Ajusté pour finir l'effet, sans le couper au milieu.": "Adattato per finire l'effetto, senza tagliarlo a metà.", "Mémoire des guirlandes :": "Memoria delle ghirlande:", "maximum inconnu (connecte les guirlandes)": "massimo sconosciuto (collega le ghirlande)", "Spectacle au hasard prêt. Vérifie la liste, puis enregistre-la dans le sapin.": "Spettacolo casuale pronto. Controlla la lista, poi salvala nell'albero.", "Fusée": "Razzo", "Pendule géant": "Pendolo gigante", "Ressort": "Molla", "Course-poursuite": "Inseguimento", "Marée": "Marea", "Avalanche": "Valanga", "Coups de pinceau": "Pennellate", "Taille de la flamme": "Dimensione della fiamma", "Taille de la masse": "Dimensione della massa", "Force de l'écrasement": "Forza della compressione", "Longueur des blocs": "Lunghezza dei blocchi", "Force de la houle": "Forza dell'onda", "Largeur du pinceau": "Larghezza del pennello", "Jouer": "Riproduci", "Transitions": "Transizioni", "images": "immagini", "Le maximum": "Il massimo", "Un nombre précis": "Un numero preciso", "Combien ?": "Quanti?", "Mémoire et limites": "Memoria e limiti", "Films maximum": "Massimo di filmati", "Mémoire utilisée": "Memoria usata", "Mesurer la mémoire": "Misura la memoria", "Oublier la mesure": "Dimentica la misura", "Efface toute la mémoire : appuie encore": "Cancella tutta la memoria: tocca ancora", "Oublier : appuie encore": "Dimentica: tocca ancora", "Cherche combien de films et d'images chaque guirlande accepte vraiment. Toute la mémoire est effacée ; ta liste d'effets reste ici. Compte quelques minutes.": "Cerca quanti filmati e immagini accetta davvero ogni ghirlanda. Tutta la memoria viene cancellata; la tua lista di effetti resta qui. Ci vogliono alcuni minuti.", "Échec :": "Errore:", "Garder ce qui est passé et le jouer": "Tieni ciò che è passato e riproducilo", "Mo": "MB", "Films :": "Filmati:", "pas encore mesuré": "non ancora misurato", "Une transition prend un film.": "Una transizione occupa un filmato.", "Un tour complet :": "Un giro completo:", "Trop de films : enlève un effet ou une transition.": "Troppi filmati: togli un effetto o una transizione.", "Trop lourd : raccourcis des boucles ou enlève un effet.": "Troppo pesante: accorcia dei cicli o togli un effetto.", "films :": "filmati:", "ou plus": "o più", "liste de lecture :": "lista di riproduzione:", "poids :": "peso:", "au moins": "almeno", "annoncé :": "dichiarato:", "les films acceptés se lancent bien": "i filmati accettati partono bene", "la guirlande n'a pas confirmé qu'elle joue les films": "la ghirlanda non ha confermato di riprodurre i filmati", "Nombre de films constaté pendant un envoi raté.": "Numero di filmati rilevato durante un invio fallito.", "Pas encore mesuré : le nombre de films est réglé sur une valeur d'essai.": "Non ancora misurato: il numero di filmati è su un valore di prova.", "Spectacle au hasard prêt (# sur # effets enregistrés).": "Spettacolo casuale pronto (# su # effetti salvati).", "Tu en voulais #, il faut enregistrer plus d'effets.": "Ne volevi #: salva più effetti.", "Boucles raccourcies à # s pour en faire tenir plus.": "Cicli accorciati a # s per farne stare di più.", "Ce qui bloque : le nombre de films.": "Cosa limita: il numero di filmati.", "Ce qui bloque : la mémoire. Des boucles plus courtes en feraient tenir plus.": "Cosa limita: la memoria. Con cicli più corti ce ne starebbero di più.", "Ce qui bloque : la durée maximum.": "Cosa limita: la durata massima.", "Vérifie la liste, puis enregistre-la dans le sapin.": "Controlla la lista, poi salvala nell'albero.", "# films demandés, la limite est # : enlève un effet ou une transition": "# filmati richiesti, il limite è #: togli un effetto o una transizione", "les boucles font # s, les guirlandes en gardent # s": "i cicli durano # s, le ghirlande ne tengono # s", "Envoi du film # sur #": "Invio del filmato # di #", "Les # films sont passés, mais la guirlande ne prend que # films dans sa liste de lecture.": "I # filmati sono passati, ma la ghirlanda ne accetta solo # nella lista.", "# films sur # sont passés.": "Sono passati # filmati su #.", "refus de la guirlande, code #": "rifiutato dalla ghirlanda, codice #", "refus de la guirlande, HTTP #": "rifiutato dalla ghirlanda, HTTP #", "film refusé, code #": "filmato rifiutato, codice #", "la guirlande a coupé l'envoi": "la ghirlanda ha interrotto l'invio", "la guirlande refuse même un tout petit film": "la ghirlanda rifiuta anche un filmato piccolissimo", "la guirlande refuse la liste de lecture": "la ghirlanda rifiuta la lista di riproduzione", "Le Wi-Fi a coupé ou la guirlande ne répond plus : réessaie.": "Il Wi-Fi è caduto o la ghirlanda non risponde più: riprova.", "Même un tout petit film est refusé : c'est le nombre de films qui bloque.": "Anche un filmato piccolissimo viene rifiutato: il limite è il numero di filmati.", "L'appli retient # films maximum.": "L'app userà al massimo # filmati.", "La mémoire est pleine : un petit film passe encore, c'est le poids qui bloque.": "La memoria è piena: un filmato piccolo ci sta ancora, il limite è il peso.", "Nombre de films : # passés": "Numero di filmati: # passati", "Longueur de la liste de lecture": "Lunghezza della lista di riproduzione", "Poids des images : # passées": "Peso delle immagini: # passate", "Mesure terminée. Le spectacle est à renvoyer dans le sapin.": "Misura finita. Salva di nuovo lo spettacolo nell'albero.", "Le spectacle joue avec les films passés, tu peux fermer l'appli.": "Lo spettacolo gira con i filmati passati, puoi chiudere l'app.", "aucun effet ne tient dans cette durée ou cette mémoire": "nessun effetto sta in questa durata o in questa memoria", "Films joués à la suite": "Filmati di seguito", "Efface toute la mémoire des guirlandes ; ta liste d'effets reste ici. Compte quelques minutes.": "Cancella tutta la memoria delle ghirlande; la tua lista di effetti resta qui. Ci vogliono alcuni minuti.", "# effets, # s sur #": "# effetti, # s su #", "# effet, # s sur #": "# effetto, # s su #", "# effets, # s": "# effetti, # s", "# effet, # s": "# effetto, # s", "# films sur #, # s sur #": "# filmati su #, # s su #", "# film sur #, # s sur #": "# filmato su #, # s su #", "# films sur #, # s": "# filmati su #, # s", "# film sur #, # s": "# filmato su #, # s", "Ton sapin peut jouer # films à la suite, # s au total.": "Il tuo albero può riprodurre # filmati di seguito, # s in totale.", "Pas encore mesuré.": "Non ancora misurato.", "Les # films sont passés, mais la guirlande n'en joue que # à la suite.": "I # filmati sono passati, ma la ghirlanda ne riproduce solo # di seguito.", "Films joués à la suite : essai avec #": "Filmati di seguito: prova con #", "Favori": "Preferito", "Favori musique": "Preferito musica", "Listes": "Liste", "Spectacle": "Spettacolo", "Essais": "Prove", "Choisir": "Scegli", "Régler": "Regola", "Mouvement": "Movimento", "Calques": "Livelli", "Superpose jusqu'à trois effets.": "Sovrapponi fino a tre effetti.", "Tu choisis l'effet du calque #": "Scegli l'effetto del livello #", "Allumer le sapin": "Accendi l'albero", "● Allumé · arrêter": "● Acceso · ferma", "✨ Ambiance": "✨ Atmosfera", "Ambiance": "Atmosfera", "⭐ Favoris : effets généraux · 🎵 Favoris musique : effets réservés aux ambiances musicales. Les deux servent aussi dans les listes au hasard et le mode DJ.": "⭐ Preferiti: effetti generali · 🎵 Preferiti musica: effetti riservati alle atmosfere musicali. Entrambi servono anche nelle liste casuali e nella modalità DJ.", "Style du hasard": "Stile casuale", "Un seul effet au hasard": "Un solo effetto a caso", "Effets de la liste": "Effetti della lista", "Modifier la liste": "Modifica la lista", "Enregistrer": "Salva", "Le sapin garde le spectacle en mémoire et le joue tout seul, sans téléphone ni Wi-Fi.": "L'albero tiene lo spettacolo in memoria e lo riproduce da solo, senza telefono né Wi-Fi.", "La liste": "La lista", "Régler tous les effets": "Regola tutti gli effetti", "Appliquer à tous": "Applica a tutti", "Ne pas changer": "Non cambiare", "Réglages fins": "Regolazioni fini", "Minuterie du sapin": "Timer dell'albero", "Allumer et éteindre tous les jours": "Accendi e spegni ogni giorno", "Marche même appli fermée, pour le spectacle. En direct, utilise plutôt les plages horaires (onglet Réglages).": "Funziona anche con l'app chiusa, per lo spettacolo. In diretta usa le fasce orarie (scheda Impostazioni).", "La minuterie est réglée dans le sapin.": "Il timer è impostato nell'albero.", "La minuterie du sapin est arrêtée.": "Il timer dell'albero è spento.", "choisis deux heures différentes": "scegli due orari diversi", "la guirlande n'a pas gardé la minuterie": "la ghirlanda non ha salvato il timer", "Un spectacle": "Uno spettacolo", "Au lancement, au plus une fois par jour, l'appli lit sur GitHub le numéro de la dernière version. Rien n'est envoyé de toi. Tu peux le décocher ici ou plus tard dans l'onglet Réglages.": "All'avvio, al massimo una volta al giorno, l'app legge su GitHub il numero dell'ultima versione. Nulla di tuo viene inviato. Puoi disattivarlo qui o più tardi nella scheda Impostazioni.", "Costumes de Noël": "Costumi di Natale", "Pull de Noël": "Maglione di Natale", "Gyroscope": "Giroscopio", "Sucette géante": "Lecca-lecca gigante", "Sapin enneigé": "Albero innevato", "Bougie géante": "Candela gigante", "Largeur de la ceinture": "Larghezza della cintura", "Nombre de motifs": "Numero di motivi", "Hauteur des rangs": "Altezza delle file", "Hauteur de la flamme": "Altezza della fiamma", "Largeur des anneaux": "Larghezza degli anelli", "Largeur des bandes": "Larghezza delle bande", "Arrête tout, comme « Forcer l'arrêt » : moteur, notification et plages horaires. Un spectacle gardé dans le sapin continue de jouer ; pour lui donner des horaires, utilise la minuterie du sapin.": "Ferma tutto, come «Termina»: motore, notifica e orari. Uno spettacolo salvato nell'albero continua; per dargli degli orari usa il timer dell'albero.", "1. Les effets": "1. Gli effetti", "2. L'envoi": "2. L'invio", "# films sur #": "# filmati su #", "# film sur #": "# filmato su #", "Sans transitions, il en tiendrait plus.": "Senza transizioni ce ne starebbero di più.", "En direct": "In diretta", "Dans le sapin": "Nell'albero", "Joué par le téléphone : l'appli doit rester ouverte.": "Riprodotto dal telefono: l'app deve restare aperta.", "Joué par le sapin tout seul : tu peux fermer l'appli.": "Riprodotto dall'albero da solo: puoi chiudere l'app.", "Lancer depuis le téléphone": "Avvia dal telefono", "Lancer dans le sapin": "Avvia nell'albero", "Le sapin joue son spectacle": "L'albero riproduce il suo spettacolo", "Aucune guirlande : touche ici pour la chercher ›": "Nessuna ghirlanda: tocca qui per cercarla ›", "Mes spectacles": "I miei spettacoli", "Nom du spectacle": "Nome dello spettacolo", "Garde la liste ci-dessous dans l'appli, sans l'envoyer au sapin. Un nom déjà pris est remplacé.": "Conserva la lista qui sotto nell'app, senza inviarla all'albero. Un nome già usato viene sostituito.", "✓ Affiché": "✓ Mostrato", "Ouvrir": "Apri", "Remplace la liste : appuie encore": "Sostituisce la lista: tocca ancora", "Supprimer ?": "Eliminare?", "Aucun spectacle enregistré.": "Nessuno spettacolo salvato.", "Spectacle #": "Spettacolo #", "# effets": "# effetti", "# effet": "# effetto", "Sapin pompette": "Albero brillo", "Mèche allumée": "Miccia accesa", "Force du tangage": "Forza del dondolio", "Grosseur de la mèche": "Spessore della miccia", "Sapinova, le jeu": "Sapinova, il gioco", "🎮 Jouer à Sapinova": "🎮 Gioca a Sapinova", "Quand le sapin joue en direct, il réagit à ta partie. Sinon, Sapin Studio se ferme pour laisser la place au jeu.": "Quando l'albero è in diretta, reagisce alla tua partita. Altrimenti Sapin Studio si chiude per fare posto al gioco.", "C'est toi ou c'est mes LED qui chauffent ?": "Sei tu o sono i miei LED che si scaldano?", "Je perds mes aiguilles pour toi.": "Perdo gli aghi per te.", "Toutes mes lumières, et je ne brille que pour toi.": "Tante luci, e brillo solo per te.", "Reste, je suis libre jusqu'à l'Épiphanie.": "Resta, sono libero fino all'Epifania.", "Bon, on joue ?": "Allora, giochiamo?", "Enregistrer l'effet en cours": "Salva l'effetto in corso", "Pioche dans Mes effets (au moins un effet enregistré), sans dépasser la durée maximum ni la mémoire des guirlandes.": "Sceglie tra I miei effetti (almeno un effetto salvato), senza superare la durata massima né la memoria delle ghirlande.", "💾 Enregistrer l'effet affiché": "💾 Salva l'effetto mostrato", "💾 Enregistrer l'effet en cours de lecture": "💾 Salva l'effetto in riproduzione", "💾 Enregistrer l'effet que je règle": "💾 Salva l'effetto che regolo", "Rien pour le moment. Touche 💾 en haut, à côté du nom de l'effet.": "Ancora niente. Tocca 💾 in alto, accanto al nome dell'effetto.", "Ajoute l'effet en cours ou ceux de Mes effets. Pour en garder un, touche 💾 en haut.": "Aggiungi l'effetto in corso o quelli di I miei effetti. Per salvarne uno, tocca 💾 in alto.", "garde d'abord des effets avec 💾, en haut. Les effets musicaux ne comptent pas": "salva prima degli effetti con 💾, in alto. Gli effetti musicali non contano"}};
 const TT={"schednow": {"en": "It is {1} · current mode: {2}", "es": "Hora: {1} · modo actual: {2}", "de": "Es ist {1} · aktueller Modus: {2}", "pt": "Hora: {1} · modo atual: {2}", "it": "Ora: {1} · modalità attuale: {2}"}, "schedto": {"en": " (until {1})", "es": " (hasta las {1})", "de": " (bis {1})", "pt": " (até {1})", "it": " (fino alle {1})"}, "sel": {"en": "{1} effect(s) selected", "es": "{1} efecto(s) seleccionado(s)", "de": "{1} Effekt(e) ausgewählt", "pt": "{1} efeito(s) selecionado(s)", "it": "{1} effetto/i selezionato/i"}, "selfav": {"en": "{1} effect(s) selected + favorites", "es": "{1} efecto(s) seleccionado(s) + favoritos", "de": "{1} Effekt(e) ausgewählt + Favoriten", "pt": "{1} efeito(s) selecionado(s) + favoritos", "it": "{1} effetto/i selezionato/i + preferiti"}, "trans": {"en": "Transition between {1} and {2}", "es": "Transición entre {1} y {2}", "de": "Übergang zwischen {1} und {2}", "pt": "Transição entre {1} e {2}", "it": "Transizione tra {1} e {2}"}, "gar": {"en": "{1} garland(s) combined: {2} LEDs.", "es": "{1} guirnalda(s) unida(s): {2} LED.", "de": "{1} Lichterkette(n) verbunden: {2} LEDs.", "pt": "{1} pisca-pisca(s) reunido(s): {2} LEDs.", "it": "{1} luce/i unita/e: {2} LED."}, "unreach": {"en": " {1} unreachable.", "es": " {1} inalcanzable(s).", "de": " {1} nicht erreichbar.", "pt": " {1} inacessível(is).", "it": " {1} non raggiungibile/i."}, "unr": {"en": "Garland unreachable: {1}", "es": "Guirnalda inalcanzable: {1}", "de": "Lichterkette nicht erreichbar: {1}", "pt": "Pisca-pisca inacessível: {1}", "it": "Luce non raggiungibile: {1}"}, "conn": {"en": "Cannot connect to {1}: {2}", "es": "No se puede conectar con {1}: {2}", "de": "Verbindung zu {1} nicht möglich: {2}", "pt": "Não foi possível conectar a {1}: {2}", "it": "Impossibile connettersi a {1}: {2}"}, "srch": {"en": "Search failed: {1}", "es": "Búsqueda imposible: {1}", "de": "Suche nicht möglich: {1}", "pt": "Busca impossível: {1}", "it": "Ricerca impossibile: {1}"}, "send": {"en": "Cannot send: {1}", "es": "No se puede enviar: {1}", "de": "Senden nicht möglich: {1}", "pt": "Não foi possível enviar: {1}", "it": "Impossibile inviare: {1}"}, "mic": {"en": "Microphone unavailable: {1}", "es": "Micrófono no disponible: {1}", "de": "Mikrofon nicht verfügbar: {1}", "pt": "Microfone indisponível: {1}", "it": "Microfono non disponibile: {1}"}, "nosave": {"en": "Settings not saved: {1}", "es": "Ajustes no guardados: {1}", "de": "Einstellungen nicht gespeichert: {1}", "pt": "Ajustes não salvos: {1}", "it": "Impostazioni non salvate: {1}"}, "oldset": {"en": "Old settings partly unreadable: {1}", "es": "Ajustes antiguos ilegibles en parte: {1}", "de": "Alte Einstellungen teilweise unlesbar: {1}", "pt": "Ajustes antigos parcialmente ilegíveis: {1}", "it": "Vecchie impostazioni in parte illeggibili: {1}"}, "dj": {"en": "DJ active · {1} · {2}", "es": "DJ activo · {1} · {2}", "de": "DJ aktiv · {1} · {2}", "pt": "DJ ativo · {1} · {2}", "it": "DJ attivo · {1} · {2}"}, "djm": {"en": "music {1} (intensity {2}%{3})", "es": "música {1} (intensidad {2} %{3})", "de": "Musik {1} (Intensität {2} %{3})", "pt": "música {1} (intensidade {2} %{3})", "it": "musica {1} (intensità {2} %{3})"}, "bpm": {"en": ", {1} beats/min", "es": ", {1} pulsaciones/min", "de": ", {1} Beats/min", "pt": ", {1} batidas/min", "it": ", {1} battiti/min"}, "off": {"en": "{1} - offline", "es": "{1} - sin conexión", "de": "{1} - offline", "pt": "{1} - offline", "it": "{1} - offline"}, "unfav": {"en": "{1} Remove “{2}” from favorites", "es": "{1} Quitar «{2}» de favoritos", "de": "{1} „{2}“ aus Favoriten entfernen", "pt": "{1} Remover «{2}» dos favoritos", "it": "{1} Rimuovi «{2}» dai preferiti"}, "fav": {"en": "{1} Make “{2}” a favorite", "es": "{1} Marcar «{2}» como favorito", "de": "{1} „{2}“ zum Favoriten machen", "pt": "{1} Marcar «{2}» como favorito", "it": "{1} Aggiungi «{2}» ai preferiti"}, "perf": {"en": "Frames per second: {1} (target {6}) · compute {2} ms per frame · longest pause {3} ms · pauses over half a second: {4} · network errors: {5}", "es": "Imágenes por segundo: {1} (objetivo {6}) · cálculo {2} ms por imagen · pausa más larga {3} ms · pausas de más de medio segundo: {4} · errores de red: {5}", "de": "Bilder pro Sekunde: {1} (Ziel {6}) · Berechnung {2} ms pro Bild · längste Pause {3} ms · Pausen über einer halben Sekunde: {4} · Netzwerkfehler: {5}", "pt": "Quadros por segundo: {1} (meta {6}) · cálculo {2} ms por quadro · maior pausa {3} ms · pausas de mais de meio segundo: {4} · erros de rede: {5}", "it": "Fotogrammi al secondo: {1} (obiettivo {6}) · calcolo {2} ms per fotogramma · pausa più lunga {3} ms · pause oltre mezzo secondo: {4} · errori di rete: {5}"}, "jlost": {"en": "Garland {1} unreachable: connection lost.", "es": "Guirnalda {1} inalcanzable: conexión perdida.", "de": "Lichterkette {1} nicht erreichbar: Verbindung verloren.", "pt": "Cordão {1} inacessível: conexão perdida.", "it": "Luci {1} non raggiungibili: connessione persa."}, "jback": {"en": "Garland {1} reconnected.", "es": "Guirnalda {1} reconectada.", "de": "Lichterkette {1} wieder verbunden.", "pt": "Cordão {1} reconectado.", "it": "Luci {1} riconnesse."}, "jstart": {"en": "App started (version {1}).", "es": "App iniciada (versión {1}).", "de": "App gestartet (Version {1}).", "pt": "App iniciado (versão {1}).", "it": "App avviata (versione {1})."}, "jstop": {"en": "App closed with the Stop button.", "es": "App cerrada con el botón Detener.", "de": "App mit der Schaltfläche Stopp beendet.", "pt": "App fechado com o botão Parar.", "it": "App chiusa con il pulsante Arresta."}, "jcrash": {"en": "The app stopped around {1} without being closed (killed by Android?).", "es": "La app se detuvo hacia las {1} sin haber sido cerrada (¿cortada por Android?).", "de": "Die App wurde gegen {1} gestoppt, ohne geschlossen worden zu sein (von Android beendet?).", "pt": "O app parou por volta de {1} sem ter sido fechado (encerrado pelo Android?).", "it": "L'app si è fermata verso le {1} senza essere stata chiusa (fermata da Android?)."}, "fpsdecl": {"en": "Frame rate announced by your garlands: {1} frames per second", "es": "Cadencia anunciada por tus guirnaldas: {1} imágenes por segundo", "de": "Von deinen Lichterketten gemeldete Bildrate: {1} Bilder pro Sekunde", "pt": "Cadência anunciada pelas suas guirlandas: {1} quadros por segundo", "it": "Frequenza dichiarata dalle tue ghirlande: {1} fotogrammi al secondo"}, "more": {"en": "Show more ({1} left)", "es": "Mostrar más ({1} restantes)", "de": "Mehr anzeigen ({1} übrig)", "pt": "Mostrar mais ({1} restantes)", "it": "Mostra altri ({1} rimanenti)"}};
 const LANGS={fr:'Français',en:'English',es:'Español',de:'Deutsch',pt:'Português (Brasil)',it:'Italiano'};
 let lang='fr';
@@ -9441,7 +14397,7 @@ const PAT=[
  [/^(.*) - hors ligne$/,m=>T('off',m[1])],
  [/^([☆★]) Retirer « (.*) » des favoris$/,m=>T('unfav',m[1],trCore(m[2]))],
  [/^([☆★]) Mettre « (.*) » en favori$/,m=>T('fav',m[1],trCore(m[2]))],
- [/^Images par seconde : ([\d.]+) \(objectif (\d+)\) · calcul ([\d.]+) ms par image · plus longue pause (\d+) ms · pauses de plus d'une demi-seconde : (\d+) · erreurs réseau : (\d+)$/,
+ [/^Images par seconde : ([\d.]+) \(objectif ([\d.]+)\) · calcul ([\d.]+) ms par image · plus longue pause (\d+) ms · pauses de plus d'une demi-seconde : (\d+) · erreurs réseau : (\d+)$/,
   m=>T('perf',m[1],m[3],m[4],m[5],m[6],m[2])],
   [/^Afficher la suite \((\d+) restants\)$/,m=>T('more',m[1])],
  [/^Cadence annoncée par tes guirlandes : (.*) images par seconde$/,m=>T('fpsdecl',m[1])],
@@ -9464,6 +14420,8 @@ function trCore(c){
   if(m){const t=trCore(m[2]);if(t!==m[2])return m[1]+t;}
   m=c.match(/^([^\p{L}\p{N}]+)(.+)$/u);
   if(m){const t=trCore(m[2]);if(t!==m[2])return m[1]+t;}
+  if(d&&/\d/.test(c)){const nums=[],k=d[c.replace(/\d+/g,n=>{nums.push(n);return '#';})];
+    if(k)return k.replace(/#/g,()=>nums.shift());}
   return c;
 }
 function tr(str){
@@ -9559,8 +14517,34 @@ def start(folder):
     engine = server.engine = Engine()
     APP = server
     engine.check_last_stop()
-    for work in (engine.run, engine.keepalive, server.serve_forever):
-        threading.Thread(target=work, daemon=True).start()
+    engine.saver = threading.Event()
+    try:                            # envoi confié à Java : jamais interrompu
+        from java import jclass
+        engine.native = jclass("fr.sapinstudio.app.FrameSender")()
+        engine.perf["native"] = True
+    except Exception as e:
+        engine.native = None
+        engine.log("Envoi Java indisponible : %s" % e)
+    def wifi():
+        """Force du signal, vitesse et canal, au moment d'une saccade."""
+        from com.chaquo.python import Python
+        info = Python.getPlatform().getApplication().getSystemService(
+            "wifi").getConnectionInfo()
+        return "Wi-Fi %d dBm · %d Mb/s · %d MHz" % (
+            info.getRssi(), info.getLinkSpeed(), info.getFrequency())
+    engine.wifi = wifi
+    sys.setswitchinterval(.001)     # le moteur reprend la main plus vite
+
+    def normal(work):
+        """Écran, enregistrement et surveillance : priorité normale."""
+        thread_priority(0)
+        work()
+    gc.collect()
+    gc.freeze()                     # le programme lui-même n'est plus à trier
+    gc.disable()                    # ménage fait par Engine.sweep
+    threading.Thread(target=engine.run, daemon=True).start()
+    for work in (engine.keepalive, server.serve_forever, engine.save_loop):
+        threading.Thread(target=normal, args=(work,), daemon=True).start()
     for ip in list(engine.wanted):
         threading.Thread(target=engine.add, args=(ip,), daemon=True).start()
 
@@ -9569,6 +14553,7 @@ def stop():
     if APP:
         APP.engine.log("Appli fermée avec le bouton Arrêter.")
         APP.engine.beat(True)
+        APP.engine.save()
         if APP.engine.live:
             APP.engine.set_live(False)
 
