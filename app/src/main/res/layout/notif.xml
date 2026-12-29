@@ -130,4 +130,15 @@
             android:textColor="#ffffff"
             android:textSize="15sp" />
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/n_quit"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_margin="3dp"
+        android:background="@drawable/btn_bg"
+        android:gravity="center"
+        android:text="✕ Fermer complètement l\'appli"
+        android:textColor="#c8cbe6"
+        android:textSize="13sp" />
 </LinearLayout>
